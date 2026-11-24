@@ -2848,14 +2848,16 @@ static void rg_handle_5204(struct rg_state *s, uint32_t base,
         int i;
         for (i = 0; i < 8; i++) {
             if (!have[i]) continue;
-            /* v3func4e: status 1 (GOOD) joins status 2 (PREFERRED) in the
-             * solid group. The factory semantics are "every lane this
-             * maneuver can be driven from is drawn solid" -- the 11-15 navi
-             * tap (01 16 16 16, one lane) and the 11-16 commute (01 01 01
-             * 16, three lanes) are the same rule at different junctions.
-             * status 1 has never been seen from Apple, so this is a rule
-             * decision with zero measured effect today. */
-            out[i] = (status[i] == 2 || status[i] == 1) ? 0x01 : 0x16;
+            /* v3func6a (Item 1, owner decision 2026-11-24): only status 2
+             * (PREFERRED) renders solid (0x01); status 1 (GOOD) and status 0
+             * (NOT_GOOD) both render hollow (0x16). Per the 2026-11-23
+             * triple-confirmed iAP2 semantics (spec + luka-dev + CarKitNavigation:
+             * 0=NOT_GOOD, 1=GOOD, 2=PREFERRED) and stock HUD tap semantics
+             * (0x01=recommended lane, 0x16=lane present), this supersedes the
+             * v3func4e rule that folded status 1 into 0x01 (which flattened
+             * Baidu's {1,2} cards into all-solid). Existing single-hollow
+             * suppression downstream applies unchanged. */
+            out[i] = (status[i] == 2) ? 0x01 : 0x16;
         }
     }
     /* v3func4d: pack the per-lane parse into the stage-13 stash. */

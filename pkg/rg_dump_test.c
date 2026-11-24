@@ -847,6 +847,98 @@ int main(void)
               n10, (unsigned)(last_c4 & 0xFFFFu));
     }
 
+    /* ==================================================================
+     * v3func6a Item 1: lane status remapping -- only PREFERRED (2) renders
+     * solid 0x01; GOOD (1) and NOT_GOOD (0) render hollow 0x16.
+     * Existing single-hollow suppression downstream & raw LG13 unchanged.
+     * ================================================================== */
+    {
+        struct v6a_case {
+            const char *tag;
+            int nlanes;
+            uint8_t st[8];
+            uint8_t want[8];
+        };
+        static const struct v6a_case cases[] = {
+            { "v6a-i1a [2,1,0]->[01,16,16]", 3, {2, 1, 0, 0, 0, 0, 0, 0}, {0x01, 0x16, 0x16, 0, 0, 0, 0, 0} },
+            { "v6a-i1b [1,1]->[16,16]",       2, {1, 1, 0, 0, 0, 0, 0, 0}, {0x16, 0x16, 0,    0, 0, 0, 0, 0} },
+            { "v6a-i1c [2,2,1]->[01,01,16]",  3, {2, 2, 1, 0, 0, 0, 0, 0}, {0x01, 0x01, 0x16, 0, 0, 0, 0, 0} },
+            { "v6a-i1d [0,2]->[16,01]",       2, {0, 2, 0, 0, 0, 0, 0, 0}, {0x16, 0x01, 0,    0, 0, 0, 0, 0} },
+            { "v6a-i1e [2,2]->[01,01]",       2, {2, 2, 0, 0, 0, 0, 0, 0}, {0x01, 0x01, 0,    0, 0, 0, 0, 0} },
+            { "v6a-i1g [2]->[01] (lone solid kept)", 1, {2, 0, 0, 0, 0, 0, 0, 0}, {0x01, 0, 0, 0, 0, 0, 0, 0} },
+        };
+        /* 5201: state=1 (active), lane_showing=1, lane_index=0, dist=500 */
+        static const uint8_t p5201_show[] = {
+            0x00, 0x05, 0x00, 0x01, 0x01,             /* state=1 */
+            0x00, 0x08, 0x00, 0x04, 0x00, 0x00, 0x01, 0xF4, /* dist=500 */
+            0x00, 0x05, 0x00, 0x12, 0x01,             /* lane_showing=1 */
+            0x00, 0x06, 0x00, 0x11, 0x00, 0x00        /* lane_index=0 */
+        };
+        size_t ci;
+        for (ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+            uint8_t body[256];
+            uint32_t pos = 0;
+            int li;
+            /* fidx = 0 (TLV 0x0001, len=6) */
+            body[pos++] = 0x00; body[pos++] = 0x06;
+            body[pos++] = 0x00; body[pos++] = 0x01;
+            body[pos++] = 0x00; body[pos++] = 0x00;
+            for (li = 0; li < cases[ci].nlanes; li++) {
+                /* LaneInformation TLV 0x0002, len=15:
+                 *   sub-TLV 0x0000 (index, len=6, u16 BE)
+                 *   sub-TLV 0x0001 (status, len=5, u8) */
+                body[pos++] = 0x00; body[pos++] = 0x0F;
+                body[pos++] = 0x00; body[pos++] = 0x02;
+                body[pos++] = 0x00; body[pos++] = 0x06;
+                body[pos++] = 0x00; body[pos++] = 0x00;
+                body[pos++] = 0x00; body[pos++] = (uint8_t)li;
+                body[pos++] = 0x00; body[pos++] = 0x05;
+                body[pos++] = 0x00; body[pos++] = 0x01;
+                body[pos++] = cases[ci].st[li];
+            }
+            memset(&S, 0, sizeof S);
+            g_capture_count = 0;
+            memset(&g_capture, 0, sizeof g_capture);
+            rg_handle_5201(&S, 0, p5201_show, (uint32_t)sizeof p5201_show);
+            rg_handle_5204(&S, 0, body, pos);
+            CHECK(g_capture_count >= 1 &&
+                  (g_capture.flags & RG_F_LANE_VALID) &&
+                  memcmp(g_capture.lane8, cases[ci].want, 8) == 0,
+                  "%s (got %02x %02x %02x %02x)",
+                  cases[ci].tag,
+                  g_capture.lane8[0], g_capture.lane8[1],
+                  g_capture.lane8[2], g_capture.lane8[3]);
+            if (ci == 0) {
+                /* Verify LG13 still records raw status values [2,1,0] */
+                uint8_t s0 = (uint8_t)((S.c_lg13_lane[0] >> 8) & 0xFFu);
+                uint8_t s1 = (uint8_t)((S.c_lg13_lane[1] >> 8) & 0xFFu);
+                uint8_t s2 = (uint8_t)((S.c_lg13_lane[2] >> 8) & 0xFFu);
+                CHECK(s0 == 2u && s1 == 1u && s2 == 0u,
+                      "v6a-i1f: LG13 preserves raw status [2,1,0] (got [%u,%u,%u])",
+                      (unsigned)s0, (unsigned)s1, (unsigned)s2);
+            }
+        }
+        /* v6a-i1h: lone-hollow suppression on single-lane [1] -> cache stores
+         * [16], emit suppresses lane_valid=0 (identical to [0] lone-hollow) */
+        {
+            static const uint8_t card_lone1[] = {
+                0x00, 0x06, 0x00, 0x01, 0x00, 0x00,
+                0x00, 0x0F, 0x00, 0x02,
+                0x00, 0x06, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x05, 0x00, 0x01, 0x01
+            };
+            memset(&S, 0, sizeof S);
+            g_capture_count = 0;
+            memset(&g_capture, 0, sizeof g_capture);
+            rg_handle_5201(&S, 0, p5201_show, (uint32_t)sizeof p5201_show);
+            rg_handle_5204(&S, 0, card_lone1, (uint32_t)sizeof card_lone1);
+            CHECK(S.lane_cache[0].valid == 1 && S.lane_cache[0].lane8[0] == 0x16 &&
+                  !(g_capture.flags & RG_F_LANE_VALID),
+                  "v6a-i1h: lone-hollow [1] -> cached 16, suppressed (lane_valid=%u)",
+                  (unsigned)(g_capture.flags & RG_F_LANE_VALID));
+        }
+    }
+
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASS",
            failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;

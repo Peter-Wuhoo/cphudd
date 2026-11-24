@@ -143,6 +143,16 @@
  * flash boot, where no phone is attached. */
 static int g_fb_armed;
 
+#ifdef RG_HOST_TEST
+static void host_dlog_v(const char *fmt, va_list ap);
+static void dlog(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    host_dlog_v(fmt, ap);
+    va_end(ap);
+}
+#else
 static void dlog(const char *fmt, ...)
 {
     /* v1-rev: /tmp ONLY. The old first candidate
@@ -163,6 +173,7 @@ static void dlog(const char *fmt, ...)
     fputc('\n', f);
     fclose(f);
 }
+#endif
 
 /* ---- logsplit (2026-11-10): per-boot log mirror -------------------- *
  * Muse 规格 logsplit-brief: every boot's log goes to its OWN
@@ -292,7 +303,7 @@ static void storm_guard(void)
  * string so a diff of the two lines reads as a suffix, not a rewrite. */
 #define CPHUDD_BUILD "pkg-v1rev-fix3+ld+diag9+blobv2diag+logsplit+v3diag2kfb+usblog+sdcopy2+v3func3u+HOTREPLAY"
 #else
-#define CPHUDD_BUILD "pkg-v1rev-fix3+ld+diag9+blobv2diag+logsplit+v3diag2kfb+usblog+sdcopy2+v3func6"
+#define CPHUDD_BUILD "pkg-v1rev-fix3+ld+diag9+blobv2diag+logsplit+v3diag2kfb+usblog+sdcopy2+v3func6a"
 #endif
 #endif
 #define CPHUDD_HOT_DST  "/tmp/cphudd.hot"
@@ -788,6 +799,14 @@ static int rmt_send(uint16_t cmd, struct rmt_param *p)
     }
     return r;
 }
+#ifdef RG_HOST_TEST
+static void host_send_arrow(uint16_t icon);
+static void host_send_distance(uint16_t metres);
+static void host_send_lane(const uint8_t lane8[8]);
+static void send_arrow(uint16_t icon) { host_send_arrow(icon); }
+static void send_distance(uint16_t metres) { host_send_distance(metres); }
+static void send_lane(const uint8_t lane8[8]) { host_send_lane(lane8); }
+#else
 static void send_arrow(uint16_t icon)
 {
     /* pkg 7 ground truth: 0x725c len=1. v1 sent a u16 (len=2). */
@@ -804,6 +823,7 @@ static void send_lane(const uint8_t lane8[8])
     struct rmt_param p; param_reset(&p); param_bytes(&p, lane8, 8);
     rmt_send(0x725d, &p);
 }
+#endif
 /* v3func6 (Item 4): only emit all-zero 725d on hide when a lane was actually
  * on screen (clear_lane != 0). Startup/replay/cycle callers still use
  * send_hide() which passes clear_lane=1 to claim/clear the HUD layer. */
@@ -1335,7 +1355,12 @@ static void apply_frame(const struct rg_pkt *pkt, struct shown_state *sh)
      * reason this is safe enough to ship. */
 #ifndef RG_NO_LANE_FWD
     {
+#ifdef RG_HOST_TEST
+        extern unsigned g_host_lane_n;
+#define lane_n g_host_lane_n
+#else
         static unsigned lane_n = 0;
+#endif
         if (pkt->flags & RG_F_LANE_VALID) {
             if (!sh->lane_valid || memcmp(sh->lane8, pkt->lane8, 8) != 0) {
                 memcpy(sh->lane8, pkt->lane8, 8);
@@ -1366,6 +1391,9 @@ static void apply_frame(const struct rg_pkt *pkt, struct shown_state *sh)
             sh->lane_sent_ms = 0;
             memset(sh->lane8, 0, 8);
         }
+#ifdef RG_HOST_TEST
+#undef lane_n
+#endif
     }
 #endif /* !RG_NO_LANE_FWD -- OFF in the hot replay build, see the note at
         * the top of this file: an open H-2 hazard would contaminate the
@@ -1964,6 +1992,13 @@ static long     g_rec_retry_until;
  * v3func4b P0 is that both write to the SAME stick. */
 static char     g_ls_dir[512];      /* "" = not found yet */
 
+#ifdef RG_HOST_TEST
+static long host_uptime_s(void);
+static int  host_mount_is_live(const char *dir);
+static long host_ms(void);
+static long rp_uptime_s(void) { return host_uptime_s(); }
+static int  rp_mount_is_live(const char *dir) { return host_mount_is_live(dir); }
+#else
 /* Monotonic uptime seconds from /proc/uptime (immune to GPS 48 h wall-clock
  * jumps; manual digit parse so we never pull __isoc99_sscanf / GLIBC 2.7). */
 static long rp_uptime_s(void)
@@ -2021,6 +2056,7 @@ static int rp_mount_is_live(const char *dir)
     fclose(m);
     return found;
 }
+#endif
 
 static int rp_probe_writable(const char *path)
 {
@@ -2030,12 +2066,16 @@ static int rp_probe_writable(const char *path)
     return 1;
 }
 
+#ifdef RG_HOST_TEST
+static long rp_ms(void) { return host_ms(); }
+#else
 static long rp_ms(void)
 {
     struct timeval tv;
     gettimeofday(&tv, NULL);
     return (long)tv.tv_sec * 1000L + (long)tv.tv_usec / 1000L;
 }
+#endif
 
 /* 1 = the bytes reached the disk. The caller must NOT count a frame that
  * failed to land: "n frames" in the log is the number of records a reader
@@ -2717,6 +2757,11 @@ static int run_cycle(void)
 #define DEVICEMGR_TCP_PORT 30101u
 #define SETTLE_MAX_SEC     20
 
+#ifdef RG_HOST_TEST
+static int  host_devicemgr_port_ready(uint16_t port);
+static void host_sleep_ms(long ms);
+static int devicemgr_port_ready(uint16_t port) { return host_devicemgr_port_ready(port); }
+#else
 static int devicemgr_port_ready(uint16_t port)
 {
     int s, fl, r, err = 0;
@@ -2749,6 +2794,7 @@ static int devicemgr_port_ready(uint16_t port)
     close(s);
     return 0;
 }
+#endif
 
 static int settle_wait_ready(uint16_t port, int max_sec)
 {
@@ -2769,10 +2815,15 @@ static int settle_wait_ready(uint16_t port, int max_sec)
             dlog("main: settle timeout after %ds", max_sec);
             return 0;
         }
+#ifdef RG_HOST_TEST
+        host_sleep_ms(500);
+#else
         usleep(500 * 1000);
+#endif
     }
 }
 
+#ifndef RG_HOST_TEST
 int main(int argc, char **argv)
 {
     const char *mode = "default(daemon)";
@@ -2889,6 +2940,7 @@ int main(int argc, char **argv)
     dlog("main: handover -> daemon (unconditional)");
     return run_daemon(fd, NULL);
 }
+#endif /* !RG_HOST_TEST */
 
 /* ==================================================================
  * logsplit (2026-11-10) -- per-boot log mirror
@@ -2928,8 +2980,14 @@ static time_t g_ls_last;         /* 1 s throttle */
 /* First writable removable mount. Same parsing/whitelist rules as
  * find_hot_image, minus the cphudd.new probe (we only need a directory).
  * fgets+strchr only: fscanf/sscanf would pull __isoc99_* / GLIBC_2.7. */
+#ifdef RG_HOST_TEST
+static int host_find_mount(char *out, size_t outlen);
+#endif
 static int ls_find_mount(char *out, size_t outlen)
 {
+#ifdef RG_HOST_TEST
+    return host_find_mount(out, outlen);
+#else
     char line[512];
     char first[512];
     FILE *m = fopen("/proc/mounts", "r");
@@ -2988,6 +3046,7 @@ static int ls_find_mount(char *out, size_t outlen)
         return 1;
     }
     return 0;
+#endif
 }
 
 /* Highest existing cphudd-<n>.log in dir, 0 if none.
