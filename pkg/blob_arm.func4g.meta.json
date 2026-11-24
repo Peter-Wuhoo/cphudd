@@ -1,0 +1,30 @@
+{
+  "handler_vaddr": 440696,
+  "state_vaddr": 441436,
+  "map_vaddr": 441232,
+  "blob_filesz": 15448,
+  "blob_memsz": 17144,
+  "branch_words": {
+    "0x3fb80": "0xea00af2e",
+    "0x3ec30": "0xea00b30f",
+    "0x3f888": "0xea00b006",
+    "0x18c34": "0xea014bad",
+    "0x3f8a4": "0xea00b00d",
+    "0x3f6ac": "0xea00b09e",
+    "0x19d40": "0xea014741",
+    "0x19d64": "0xea014722",
+    "0x3ecf0": "0xea00b32a"
+  },
+  "entries": {
+    "rg_entry_startid": "0x6b840",
+    "rg_entry_accepted": "0x6b874",
+    "rg_entry_append": "0x6b8a8",
+    "rg_entry_tick": "0x6baf0",
+    "rg_entry_ident_done": "0x6b8e0",
+    "rg_entry_fillptr": "0x6b92c",
+    "rg_entry_dispatch": "0x6ba4c",
+    "rg_entry_cbk": "0x6b9f4",
+    "rg_entry_idac": "0x6b9a0"
+  },
+  "icon_map": "010203010d01010107010c010c04050101010d0d0203151461620d0c010101010101010101010101010101010101010b090405011514"
+}

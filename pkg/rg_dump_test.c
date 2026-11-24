@@ -1,0 +1,681 @@
+/*
+ * rg_dump_test.c — host acceptance test for the stage-11/12 hex dump.
+ *
+ * WHY THIS FILE EXISTS (v3func4f, 2026-11-19)
+ *   The func4f brief asks for a desktop test that proves the LG11/LG12 hex
+ *   is byte-for-byte the input packet. That test could not run before this
+ *   version: rg_dump_emit() sat inside `#ifndef RG_HOST_TEST`, so on the
+ *   desktop the dump path did not exist at all. It is now compiled for both
+ *   builds and rg_diag_send() has a host stub that captures the records.
+ *
+ * WHAT IT CHECKS
+ *   1. one 63-byte chunk      -> 126 hex chars, equal to the input
+ *   2. a 100-byte body        -> 2 chunks, reassembly equal to the input
+ *   3. every emitted hex byte is an ASCII hex digit (this is the actual
+ *      regression: the car wrote 0x84/0x99 instead of '0'/'9')
+ *   4. chunk header fields (c1 index/total, c2 raw count, c4 source kind)
+ *
+ * Build:  python -m ziglang cc -I. -o rg_dump_test rg_dump_test.c
+ *         (RG_HOST_TEST is defined below, before the include)
+ */
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+
+#define RG_HOST_TEST 1
+#include "iap2_rg_blob.c"
+
+static int failures = 0;
+#define CHECK(cond, ...) do { \
+    if (!(cond)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); \
+                   printf(__VA_ARGS__); printf("\n"); failures++; } \
+    else { printf("ok: "); printf(__VA_ARGS__); printf("\n"); } \
+} while (0)
+
+/* Reassemble every captured record into one hex string, in arrival order. */
+static char g_hex[8192];
+static int  g_hex_n;
+
+static void collect(void)
+{
+    int i, k;
+    g_hex_n = 0;
+    for (i = 0; i < g_diag_capture_n; i++) {
+        const struct rg_diag *d = &g_diag_capture[i];
+        if (d->stage != 11u && d->stage != 12u) continue;
+        const uint8_t *p1 = (const uint8_t *)d + 32;
+        const uint8_t *p2 = (const uint8_t *)d + 104;
+        uint32_t nhex = (uint32_t)d->c2 * 2u;
+        for (k = 0; k < (int)nhex; k++)
+            g_hex[g_hex_n++] = (char)((k < 70) ? p1[k] : p2[k - 70]);
+    }
+    g_hex[g_hex_n] = 0;
+}
+
+static void expect_hex(const uint8_t *buf, int len, const char *what)
+{
+    char want[8192];
+    int i, bad = 0;
+    for (i = 0; i < len; i++) sprintf(want + 2 * i, "%02x", buf[i]);
+    want[2 * len] = 0;
+    CHECK(g_hex_n == 2 * len, "%s: hex length %d == %d (len x2)", what, g_hex_n, 2 * len);
+    CHECK(strcmp(g_hex, want) == 0, "%s: hex equals input", what);
+    for (i = 0; i < g_hex_n; i++) {
+        char c = g_hex[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) bad++;
+    }
+    CHECK(bad == 0, "%s: all %d hex chars are ASCII hex digits (bad=%d)",
+          what, g_hex_n, bad);
+}
+
+int main(void)
+{
+    static uint8_t buf[256];
+    int i;
+
+    /* ---- 1. exactly one full chunk (63 raw bytes) ---- */
+    for (i = 0; i < 63; i++) buf[i] = (uint8_t)(i * 7 + 3);
+    g_diag_capture_n = 0;
+    rg_dump_emit(0, &S, 11, 0, buf, 63, 0, 0, 0);
+    CHECK(g_diag_capture_n == 1, "63 B -> 1 record (got %d)", g_diag_capture_n);
+    if (g_diag_capture_n == 1) {
+        CHECK((g_diag_capture[0].c1 >> 16) == 1u, "63 B -> total_chunks 1");
+        CHECK((g_diag_capture[0].c1 & 0xffffu) == 0u, "63 B -> chunk index 0");
+        CHECK(g_diag_capture[0].c2 == 63u, "63 B -> c2 63");
+        CHECK(g_diag_capture[0].c4 == 0u, "63 B -> c4 source kind 0");
+        CHECK(g_diag_capture[0].stage == 11u, "63 B -> stage 11");
+        collect();
+        expect_hex(buf, 63, "63 B");
+    }
+
+    /* ---- 2. two chunks (100 raw bytes) ---- */
+    for (i = 0; i < 100; i++) buf[i] = (uint8_t)(255 - i);
+    g_diag_capture_n = 0;
+    rg_dump_emit(0, &S, 11, 0, buf, 100, 0, 0, 0);
+    CHECK(g_diag_capture_n == 2, "100 B -> 2 records (got %d)", g_diag_capture_n);
+    if (g_diag_capture_n == 2) {
+        CHECK((g_diag_capture[0].c1 >> 16) == 2u, "100 B -> total_chunks 2");
+        CHECK((g_diag_capture[1].c1 & 0xffffu) == 1u, "100 B -> second index 1");
+        CHECK(g_diag_capture[0].c2 == 63u, "100 B -> chunk0 c2 63");
+        CHECK(g_diag_capture[1].c2 == 37u, "100 B -> chunk1 c2 37");
+        collect();
+        expect_hex(buf, 100, "100 B");
+    }
+
+    /* ---- 3. a real 0x5204 body through the handler ---- */
+    {
+        static const uint8_t body[] = {
+            0x00, 0x06, 0x00, 0x00, 0x00, 0x10,             /* id 0x00 */
+            0x00, 0x06, 0x00, 0x01, 0x00, 0x03,             /* fidx 3 */
+            0x00, 0x0D, 0x00, 0x02,                          /* LaneInformations */
+            0x00, 0x06, 0x00, 0x00, 0x00, 0x00,              /*  pos 0 */
+            0x00, 0x05, 0x00, 0x01, 0x02,                    /*  status 2 */
+        };
+        g_diag_capture_n = 0;
+        rg_handle_5204(&S, 0, body, (uint32_t)sizeof body);
+        CHECK(g_diag_capture_n >= 1, "0x5204 body -> at least one dump record (got %d)",
+              g_diag_capture_n);
+        if (g_diag_capture_n >= 1) {
+            CHECK(g_diag_capture[0].stage == 11u, "0x5204 body -> stage 11");
+            CHECK(g_diag_capture[0].c4 == 0u, "0x5204 body -> c4 0 (0x5204)");
+            collect();
+            expect_hex(body, (int)sizeof body, "0x5204 body");
+        }
+    }
+
+    /* ---- 4. road name (stage 14), plaintext, on change only ---- */
+    {
+        /* 0x5201: state=1, TLV 0x03 = "匝道" (UTF-8 e5 8c 9d e9 81 93) */
+        static const uint8_t b1[] = {
+            0x00, 0x05, 0x00, 0x01, 0x01,
+            0x00, 0x0A, 0x00, 0x03, 0xE5, 0x8C, 0x9D, 0xE9, 0x81, 0x93,
+        };
+        /* same road again -> must NOT emit a second stage-14 record */
+        /* then a different road: 0x03 = "长江道" (e9 95 bf e6 b1 9f e9 81 93) */
+        static const uint8_t b2[] = {
+            0x00, 0x05, 0x00, 0x01, 0x01,
+            0x00, 0x0D, 0x00, 0x03,
+            0xE9, 0x95, 0xBF, 0xE6, 0xB1, 0x9F, 0xE9, 0x81, 0x93,
+        };
+        int n14, i, first = -1;
+
+        g_diag_capture_n = 0;
+        rg_handle_5201(&S, 0, b1, (uint32_t)sizeof b1);
+        n14 = 0;
+        for (i = 0; i < g_diag_capture_n; i++)
+            if (g_diag_capture[i].stage == 14) { n14++; if (first < 0) first = i; }
+        CHECK(n14 == 1, "road: first 0x5201 emits exactly 1 stage-14 record (got %d)", n14);
+        if (first >= 0) {
+            const char *p = (const char *)&g_diag_capture[first] + 32;
+            CHECK(g_diag_capture[first].c2 == 6u, "road: c2 6 bytes (got %u)",
+                  (unsigned)g_diag_capture[first].c2);
+            CHECK(strcmp(p, "\xE5\x8C\x9D\xE9\x81\x93") == 0,
+                  "road: payload is the UTF-8 name, not hex");
+        }
+
+        g_diag_capture_n = 0;
+        rg_handle_5201(&S, 0, b1, (uint32_t)sizeof b1);
+        n14 = 0;
+        for (i = 0; i < g_diag_capture_n; i++)
+            if (g_diag_capture[i].stage == 14) n14++;
+        CHECK(n14 == 0, "road: unchanged name emits nothing (got %d)", n14);
+
+        g_diag_capture_n = 0;
+        rg_handle_5201(&S, 0, b2, (uint32_t)sizeof b2);
+        n14 = 0; first = -1;
+        for (i = 0; i < g_diag_capture_n; i++)
+            if (g_diag_capture[i].stage == 14) { n14++; if (first < 0) first = i; }
+        CHECK(n14 == 1, "road: changed name emits exactly 1 record (got %d)", n14);
+        if (first >= 0)
+            CHECK(g_diag_capture[first].c2 == 9u, "road: new name is 9 bytes (got %u)",
+                  (unsigned)g_diag_capture[first].c2);
+    }
+
+    /* ---- 5. stage 15: bitmap packing + the idxvalid reading ---- */
+    {
+        int i, k, found = -1;
+        const uint8_t *p;
+
+        /* (a) direct: slots 0, 4 and 63 valid -> byte0 bit0|bit4, byte7 bit7 */
+        for (i = 0; i < RG_LANE_CACHE_N; i++) S.lane_cache[i].valid = 0;
+        S.lane_cache[0].valid = 1;
+        S.lane_cache[4].valid = 1;
+        S.lane_cache[63].valid = 1;
+        S.c_lc_miss = 7;
+        S.lane_index = 4;
+        g_diag_capture_n = 0;
+        rg_lc_bitmap_emit(0, &S);
+        CHECK(g_diag_capture_n == 1, "stage15: one record per call (got %d)", g_diag_capture_n);
+        if (g_diag_capture_n == 1) {
+            p = (const uint8_t *)&g_diag_capture[0] + 32;
+            CHECK(g_diag_capture[0].stage == 15u, "stage15: stage byte 15");
+            CHECK(g_diag_capture[0].c2 == 4u, "stage15: c2 carries the index");
+            CHECK(g_diag_capture[0].c1 == 7u, "stage15: c1 carries the miss count");
+            CHECK((p[0] & 0x11u) == 0x11u, "stage15: slots 0 and 4 set (byte0=0x%02x)", p[0]);
+            CHECK((p[7] & 0x80u) == 0x80u, "stage15: slot 63 set (byte7=0x%02x)", p[7]);
+            CHECK(p[1] == 0u && p[6] == 0u, "stage15: untouched bytes stay 0");
+        }
+
+        /* (b) the reading cphudd prints: bit for the missed index */
+        for (i = 0; i < RG_LANE_CACHE_N; i++) S.lane_cache[i].valid = 0;
+        S.visible = 1;
+        S.lane_showing = 1;
+        S.lane_index = 4;
+        g_diag_capture_n = 0;
+        rg_emit_if_changed(&S, 0);
+        for (k = 0; k < g_diag_capture_n; k++)
+            if (g_diag_capture[k].stage == 15) { found = k; break; }
+        CHECK(found >= 0, "stage15: a real miss emits a bitmap record");
+        if (found >= 0) {
+            p = (const uint8_t *)&g_diag_capture[found] + 32;
+            CHECK(g_diag_capture[found].c2 == 4u, "stage15: miss reports idx 4");
+            CHECK(((p[4 >> 3] >> (4 & 7)) & 1u) == 0u,
+                  "stage15: idxvalid = 0 when the slot is empty (Apple late)");
+        }
+
+        /* (c) same miss, slot now valid -> the bit reads 1 (our bug shape) */
+        S.lane_cache[4].valid = 1;
+        g_diag_capture_n = 0;
+        rg_lc_bitmap_emit(0, &S);
+        if (g_diag_capture_n == 1) {
+            p = (const uint8_t *)&g_diag_capture[0] + 32;
+            CHECK(((p[4 >> 3] >> (4 & 7)) & 1u) == 1u,
+                  "stage15: idxvalid = 1 when the slot is valid (our bug)");
+        }
+        S.visible = 0; S.lane_showing = 0;
+    }
+
+    /* ---- 6. v3func4g-fix1: one-time probe init now lives in rg_state ---- */
+    {
+        struct rg_state *s = &S;
+        memset(&S, 0, sizeof S);
+        rg_on_dispatch(0, 0, 0x1234);   /* tab=0 -> snapshot walk skipped */
+        CHECK(s->probe_inited == 1, "probe: flag set on the first dispatch");
+        CHECK(s->c_last_state == 0xFF, "probe: c_last_state 0xFF (got %02x)",
+              (unsigned)s->c_last_state);
+        CHECK(s->c_st0_last_mt == 0xFF, "probe: c_st0_last_mt 0xFF (got %02x)",
+              (unsigned)s->c_st0_last_mt);
+        CHECK(s->c_st0_last_dist == 0xFFFF,
+              "probe: c_st0_last_dist 0xFFFF (got %04x)",
+              (unsigned)s->c_st0_last_dist);
+
+        /* second dispatch must not re-run the init */
+        s->c_last_state = 0x02;
+        s->c_st0_last_mt = 0x03;
+        s->c_st0_last_dist = 0x0123;
+        rg_on_dispatch(0, 0, 0x1234);
+        CHECK(s->c_last_state == 0x02,
+              "probe: second dispatch keeps c_last_state (got %02x)",
+              (unsigned)s->c_last_state);
+        CHECK(s->c_st0_last_mt == 0x03,
+              "probe: second dispatch keeps c_st0_last_mt (got %02x)",
+              (unsigned)s->c_st0_last_mt);
+        CHECK(s->c_st0_last_dist == 0x0123,
+              "probe: second dispatch keeps c_st0_last_dist (got %04x)",
+              (unsigned)s->c_st0_last_dist);
+    }
+
+    /* ---- 7. v3func4g-fix1: a transient state=0 keeps the lane cache ----
+     * The 400 ms grace window cannot be driven on the host (rg_mono_ms()
+     * returns 0 there), so the "committed hide" half is exercised by
+     * calling rg_hide() directly -- that is the exact function the expiry
+     * path calls, so the counting behaviour under test is the same. */
+    {
+        /* rg_tlv_scan() framing is [total_len u16 BE][id u16 BE][value..],
+         * where total_len includes the 4-byte header. A 1-byte TLV is
+         * therefore 5 bytes: 00 05 <id> <val>. */
+        static const uint8_t st0[] = { 0x00, 0x05, 0x00, 0x01, 0x00 };
+        static const uint8_t st1[] = { 0x00, 0x05, 0x00, 0x01, 0x01 };
+        static const uint8_t end[] = { 0x00, 0x05, 0x00, 0x14, 0x00 };
+
+        memset(&S, 0, sizeof S);
+        S.lane_cache[3].valid = 1;
+        S.lane_cache[3].lane8[0] = 0x16;
+        S.rg_state = 1;
+        S.visible = 1;
+        S.c_lc_clear = 0;
+
+        /* (a) a swallowed state=0 pulse must NOT flush the cache */
+        rg_handle_5201(&S, 0, st0, (uint32_t)sizeof st0);
+        CHECK(S.c_lc_clear == 0,
+              "transient: state=0 pulse does not clear (clear=%u)",
+              (unsigned)S.c_lc_clear);
+        CHECK(S.lane_cache[3].valid == 1,
+              "transient: the cached slot survives the pulse");
+        CHECK(S.rg_state == 1,
+              "transient: rg_state keeps the last non-zero value (got %u)",
+              (unsigned)S.rg_state);
+
+        /* (b) st=1 inside the window: pulse suppressed, still no clear */
+        rg_handle_5201(&S, 0, st1, (uint32_t)sizeof st1);
+        CHECK(S.c_lc_clear == 0,
+              "transient: st=1 after the pulse does not clear either");
+        CHECK(S.c_hid_sup == 1, "transient: the pulse was counted suppressed (got %u)",
+              (unsigned)S.c_hid_sup);
+        CHECK(S.lane_cache[3].valid == 1, "transient: slot still cached");
+
+        /* (c) v3func5 (Feature 5): committed hide DEFERS clear by 10 s instead
+         * of wiping immediately; once 10 s elapses, clear runs exactly once
+         * and a repeated hide does not clear again. */
+        g_test_mono_ms = 1000u;
+        S.c_lc_clear = 0;
+        S.c_lc_clear_defer = 0;
+        S.lc_flush_at = 0;
+        S.visible = 1;
+        S.rg_state = 1;
+        rg_hide(&S, 0, 2);
+        CHECK(S.c_lc_clear == 0 && S.lc_flush_at != 0,
+              "real end: committed hide defers flush (clear=%u flush_at=%u)",
+              (unsigned)S.c_lc_clear, (unsigned)S.lc_flush_at);
+        CHECK(S.lane_cache[3].valid == 1,
+              "real end: slot survives while inside 10 s defer window");
+        g_test_mono_ms = 11000u;
+        rg_on_tick(0);
+        CHECK(S.c_lc_clear == 1 && S.c_lc_clear_defer == 1,
+              "real end: flush executes after 10 s (clear=%u defer=%u)",
+              (unsigned)S.c_lc_clear, (unsigned)S.c_lc_clear_defer);
+        CHECK(S.lane_cache[3].valid == 0, "real end: the cache is empty");
+        rg_hide(&S, 0, 2);
+        g_test_mono_ms = 25000u;
+        rg_on_tick(0);
+        CHECK(S.c_lc_clear == 1,
+              "real end: a repeated hide does not clear again (got %u)",
+              (unsigned)S.c_lc_clear);
+
+        /* (d) TLV 0x14 == 0 hard end clears immediately and exactly once */
+        S.lane_cache[3].valid = 1;
+        S.c_lc_clear = 0;
+        S.c_lc_clear_hard = 0;
+        S.lc_flush_at = 0;
+        S.rg_state = 1;
+        S.visible = 1;
+        rg_handle_5201(&S, 0, end, (uint32_t)sizeof end);
+        CHECK(S.c_lc_clear == 1 && S.c_lc_clear_hard == 1 && S.lc_flush_at == 0,
+              "hard end: TLV 0x14==0 clears immediately once (clear=%u hard=%u)",
+              (unsigned)S.c_lc_clear, (unsigned)S.c_lc_clear_hard);
+        CHECK(S.lane_cache[3].valid == 0, "hard end: the cache is empty");
+        CHECK(S.rg_state == 0, "hard end: rg_state is zeroed (got %u)",
+              (unsigned)S.rg_state);
+        g_test_mono_ms = 40000u;
+        rg_on_tick(0);
+        CHECK(S.c_lc_clear == 1, "hard end: no second clear after 15 s");
+        g_test_mono_ms = 0u;
+    }
+
+    /* ---- 8. v3func5 Feature 1: lane pairing diag (LC16 store + LC17 inv) ---- */
+    {
+        /* 7-lane card stored under fidx=6: [2,2,2,2,2,0,0] -> 01x5 16x2 00 */
+        static const uint8_t card7_ix6[] = {
+            0x00, 0x06, 0x00, 0x00, 0x00, 0x10,
+            0x00, 0x06, 0x00, 0x01, 0x00, 0x06,
+            0x00, 0x0F, 0x00, 0x02, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01, 0x02,
+            0x00, 0x0F, 0x00, 0x02, 0x00, 0x06, 0x00, 0x00, 0x00, 0x01, 0x00, 0x05, 0x00, 0x01, 0x02,
+            0x00, 0x0F, 0x00, 0x02, 0x00, 0x06, 0x00, 0x00, 0x00, 0x02, 0x00, 0x05, 0x00, 0x01, 0x02,
+            0x00, 0x0F, 0x00, 0x02, 0x00, 0x06, 0x00, 0x00, 0x00, 0x03, 0x00, 0x05, 0x00, 0x01, 0x02,
+            0x00, 0x0F, 0x00, 0x02, 0x00, 0x06, 0x00, 0x00, 0x00, 0x04, 0x00, 0x05, 0x00, 0x01, 0x02,
+            0x00, 0x0F, 0x00, 0x02, 0x00, 0x06, 0x00, 0x00, 0x00, 0x05, 0x00, 0x05, 0x00, 0x01, 0x00,
+            0x00, 0x0F, 0x00, 0x02, 0x00, 0x06, 0x00, 0x00, 0x00, 0x06, 0x00, 0x05, 0x00, 0x01, 0x00,
+        };
+        static const uint8_t want7[8] = { 1, 1, 1, 1, 1, 0x16, 0x16, 0 };
+        /* malformed 5204 without fidx -> fallback to s->lane_index */
+        static const uint8_t card_nofidx[] = {
+            0x00, 0x06, 0x00, 0x00, 0x00, 0x10,
+            0x00, 0x0F, 0x00, 0x02, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01, 0x02,
+        };
+        /* 5201: state=1, lane_idx=2, lane_showing=1 */
+        static const uint8_t show_idx2[] = {
+            0x00, 0x05, 0x00, 0x01, 0x01,
+            0x00, 0x06, 0x00, 0x10, 0x00, 0x02,
+            0x00, 0x05, 0x00, 0x12, 0x01,
+        };
+        static const uint8_t hide_lane[] = {
+            0x00, 0x05, 0x00, 0x01, 0x01,
+            0x00, 0x06, 0x00, 0x10, 0x00, 0x02,
+            0x00, 0x05, 0x00, 0x12, 0x00,
+        };
+        int k, f16 = -1, f17 = -1, f17_end = -1;
+
+        /* (a) wrong-slot scenario: stored at ix=6, pointer=2 misses */
+        memset(&S, 0, sizeof S);
+        g_diag_capture_n = 0;
+        rg_handle_5204(&S, 0, card7_ix6, (uint32_t)sizeof card7_ix6);
+        for (k = 0; k < g_diag_capture_n; k++)
+            if (g_diag_capture[k].stage == 16) f16 = k;
+        CHECK(f16 >= 0, "f1-diag: store emits LC16 record");
+        if (f16 >= 0) {
+            const uint8_t *pat = (const uint8_t *)&g_diag_capture[f16] + 32;
+            CHECK(g_diag_capture[f16].c1 == 6u && g_diag_capture[f16].c2 == 6u &&
+                  (g_diag_capture[f16].flags & 1u) == 0u,
+                  "f1-diag: LC16 reports store_ix=6 raw_fidx=6 fallback=0");
+            CHECK(memcmp(pat, want7, 8) == 0,
+                  "f1-diag: LC16 carries exact 7-lane pattern");
+        }
+        g_diag_capture_n = 0;
+        rg_handle_5201(&S, 0, show_idx2, (uint32_t)sizeof show_idx2);
+        for (k = 0; k < g_diag_capture_n; k++)
+            if (g_diag_capture[k].stage == 17) f17 = k;
+        CHECK(f17 >= 0, "f1-diag: miss emits LC17 cache inventory");
+        if (f17 >= 0) {
+            const uint8_t *e = (const uint8_t *)&g_diag_capture[f17] + 32;
+            unsigned ix = (unsigned)e[0] | ((unsigned)e[1] << 8);
+            CHECK(g_diag_capture[f17].c2 == 2u && g_diag_capture[f17].pkt == 1u &&
+                  (g_diag_capture[f17].c4 >> 16) == 1u && (g_diag_capture[f17].flags & 1u) == 0u,
+                  "f1-diag: LC17 start want_idx=2 valid=1");
+            CHECK(ix == 6u && memcmp(e + 2, want7, 8) == 0,
+                  "f1-diag: LC17 inventory lists slot 6 with 7-lane pattern");
+        }
+        /* closing the miss window emits LC17 ev=end */
+        g_diag_capture_n = 0;
+        rg_handle_5201(&S, 0, hide_lane, (uint32_t)sizeof hide_lane);
+        for (k = 0; k < g_diag_capture_n; k++)
+            if (g_diag_capture[k].stage == 17 && (g_diag_capture[k].flags & 1u)) f17_end = k;
+        CHECK(f17_end >= 0, "f1-diag: closing miss window emits LC17 ev=end");
+
+        /* (b) unsent scenario: empty cache, pointer=2 misses -> LC17 valid=0 */
+        memset(&S, 0, sizeof S);
+        g_diag_capture_n = 0;
+        rg_handle_5201(&S, 0, show_idx2, (uint32_t)sizeof show_idx2);
+        f17 = -1;
+        for (k = 0; k < g_diag_capture_n; k++)
+            if (g_diag_capture[k].stage == 17) f17 = k;
+        CHECK(f17 >= 0 && g_diag_capture[f17].pkt == 0u &&
+              (g_diag_capture[f17].c4 >> 16) == 0u,
+              "f1-diag: unsent scenario LC17 reports valid=0 (empty)");
+
+        /* (c) fallback scenario: fidx absent -> uses s->lane_index */
+        memset(&S, 0, sizeof S);
+        S.lane_index = 9u;
+        g_diag_capture_n = 0;
+        rg_handle_5204(&S, 0, card_nofidx, (uint32_t)sizeof card_nofidx);
+        f16 = -1;
+        for (k = 0; k < g_diag_capture_n; k++)
+            if (g_diag_capture[k].stage == 16) f16 = k;
+        CHECK(f16 >= 0 && g_diag_capture[f16].c1 == 9u &&
+              g_diag_capture[f16].c2 == 0xFFFFu &&
+              (g_diag_capture[f16].flags & 1u) == 1u &&
+              g_diag_capture[f16].c4 == 9u,
+              "f1-diag: fallback store reports ix=9 raw=0xFFFF fallback=1 ptr=9");
+    }
+
+    /* ---- 9. v3func5 Feature 5: lane flush defer (all 6 brief scenarios) ---- */
+    {
+        static const uint8_t st0[] = { 0x00, 0x05, 0x00, 0x01, 0x00 };
+        static const uint8_t st3[] = { 0x00, 0x05, 0x00, 0x01, 0x03 };
+        static const uint8_t st1[] = { 0x00, 0x05, 0x00, 0x01, 0x01 };
+        static const uint8_t end[] = { 0x00, 0x05, 0x00, 0x14, 0x00 };
+        static const uint8_t c_tpl[] = {
+            0x00, 0x06, 0x00, 0x00, 0x00, 0x10,
+            0x00, 0x06, 0x00, 0x01, 0x00, 0x00, /* byte 11 = fidx */
+            0x00, 0x0F, 0x00, 0x02, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01, 0x02,
+        };
+        uint8_t card[sizeof c_tpl];
+        uint8_t show_p[] = {
+            0x00, 0x05, 0x00, 0x01, 0x01,
+            0x00, 0x06, 0x00, 0x10, 0x00, 0x00, /* byte 10 = idx */
+            0x00, 0x05, 0x00, 0x12, 0x01,
+        };
+        int idx;
+
+        /* 9.1 Accident replay: fidx 0..5 -> st=0 -> +500ms st=3 -> st=1 -> idx 1,2,3 HIT */
+        memset(&S, 0, sizeof S);
+        g_test_mono_ms = 1000u;
+        rg_handle_5201(&S, 0, st1, (uint32_t)sizeof st1); /* active route */
+        for (idx = 0; idx < 6; idx++) {
+            memcpy(card, c_tpl, sizeof c_tpl);
+            card[11] = (uint8_t)idx;
+            rg_handle_5204(&S, 0, card, (uint32_t)sizeof card);
+        }
+        rg_handle_5201(&S, 0, st0, (uint32_t)sizeof st0); /* arms 400ms hide */
+        g_test_mono_ms = 1500u; /* +500ms: st=3 commits hide -> arms 10s flush defer */
+        rg_handle_5201(&S, 0, st3, (uint32_t)sizeof st3);
+        CHECK(S.visible == 0 && S.lc_flush_at == 1500u && S.c_lc_clear == 0,
+              "f5-9.1: st=3 commits hide but defers flush (vis=%u flush_at=%u clear=%u)",
+              (unsigned)S.visible, (unsigned)S.lc_flush_at, (unsigned)S.c_lc_clear);
+        g_test_mono_ms = 1508u; /* +8ms: st=1 recovers and spares cache */
+        rg_handle_5201(&S, 0, st1, (uint32_t)sizeof st1);
+        CHECK(S.c_lc_spare >= 1 && S.c_lc_clear == 0 && S.lc_flush_at == 0,
+              "f5-9.1: st=1 spares cache (spare=%u clear=%u)",
+              (unsigned)S.c_lc_spare, (unsigned)S.c_lc_clear);
+        for (idx = 1; idx <= 3; idx++) {
+            show_p[10] = (uint8_t)idx;
+            g_capture_count = 0;
+            rg_handle_5201(&S, 0, show_p, (uint32_t)sizeof show_p);
+            CHECK((g_capture.flags & RG_F_LANE_VALID) != 0 && S.c_lc_miss == 0,
+                  "f5-9.1: window idx=%d HIT (flags=0x%02x miss=%u)",
+                  idx, (unsigned)g_capture.flags, (unsigned)S.c_lc_miss);
+        }
+
+        /* 9.2 True end: st=0 -> committed hide -> >10s silence -> cleared, window misses */
+        g_test_mono_ms = 2000u;
+        rg_handle_5201(&S, 0, st0, (uint32_t)sizeof st0);
+        g_test_mono_ms = 2500u;
+        rg_handle_5201(&S, 0, st0, (uint32_t)sizeof st0); /* commits hide */
+        CHECK(S.visible == 0 && S.lc_flush_at == 2500u && S.c_lc_clear == 0,
+              "f5-9.2: hide committed, flush armed at 2500");
+        g_test_mono_ms = 12500u; /* +10s */
+        rg_on_tick(0);
+        CHECK(S.c_lc_clear == 1 && S.c_lc_clear_defer == 1 && S.lc_flush_at == 0,
+              "f5-9.2: 10s expiry flushes cache (clear=%u dclr=%u)",
+              (unsigned)S.c_lc_clear, (unsigned)S.c_lc_clear_defer);
+        show_p[10] = 2;
+        rg_handle_5201(&S, 0, show_p, (uint32_t)sizeof show_p);
+        CHECK(S.c_lc_miss >= 1, "f5-9.2: post-expiry window misses (miss=%u)",
+              (unsigned)S.c_lc_miss);
+
+        /* 9.3 Hard end (0x14==0): immediate clear, no second clear */
+        memset(&S, 0, sizeof S);
+        g_test_mono_ms = 5000u;
+        rg_handle_5201(&S, 0, st1, (uint32_t)sizeof st1);
+        memcpy(card, c_tpl, sizeof c_tpl);
+        card[11] = 2;
+        rg_handle_5204(&S, 0, card, (uint32_t)sizeof card);
+        rg_handle_5201(&S, 0, end, (uint32_t)sizeof end);
+        CHECK(S.c_lc_clear == 1 && S.c_lc_clear_hard == 1 && S.lc_flush_at == 0 &&
+              S.lane_cache[2].valid == 0,
+              "f5-9.3: 0x14==0 clears immediately (clear=%u hclr=%u)",
+              (unsigned)S.c_lc_clear, (unsigned)S.c_lc_clear_hard);
+        g_test_mono_ms = 20000u;
+        rg_on_tick(0);
+        CHECK(S.c_lc_clear == 1, "f5-9.3: no second clear after 15s");
+
+        /* 9.4 New route within 10s: +5s new 5204 spares & overwrites slot */
+        memset(&S, 0, sizeof S);
+        g_test_mono_ms = 1000u;
+        rg_handle_5201(&S, 0, st1, (uint32_t)sizeof st1);
+        S.lane_cache[0].valid = 1;
+        S.lane_cache[0].lane8[0] = 0x16;
+        S.lane_cache[0].lane8[1] = 0x16;
+        rg_hide(&S, 0, 2); /* arms flush at 1000 */
+        g_test_mono_ms = 6000u; /* +5s (<10s) */
+        memcpy(card, c_tpl, sizeof c_tpl);
+        card[11] = 0; /* stores 0x01 in lane 0 */
+        rg_handle_5204(&S, 0, card, (uint32_t)sizeof card);
+        CHECK(S.c_lc_spare == 1 && S.c_lc_clear == 0 && S.lc_flush_at == 0,
+              "f5-9.4: +5s new 5204 spares pending flush (spare=%u clear=%u)",
+              (unsigned)S.c_lc_spare, (unsigned)S.c_lc_clear);
+        CHECK(S.lane_cache[0].lane8[0] == 0x01 && S.lane_cache[0].lane8[1] == 0x00,
+              "f5-9.4: slot 0 holds new route pattern, not old");
+
+        /* 9.6 Silent trap: true end -> 2 min silence -> new route pushes 5204 then 5201
+         * (a) with rg_on_tick running during silence */
+        memset(&S, 0, sizeof S);
+        g_test_mono_ms = 1000u;
+        rg_handle_5201(&S, 0, st1, (uint32_t)sizeof st1);
+        S.lane_cache[7].valid = 1;
+        S.lane_cache[7].lane8[0] = 0x01;
+        rg_hide(&S, 0, 2); /* arms at 1000 */
+        g_test_mono_ms = 11000u; /* +10s during silence */
+        rg_on_tick(0);
+        CHECK(S.c_lc_clear == 1 && S.lane_cache[7].valid == 0,
+              "f5-9.6a: rg_on_tick clears stale cache at +10s during silence");
+        g_test_mono_ms = 121000u; /* +2 min: new route pushes 5204 then 5201 */
+        memcpy(card, c_tpl, sizeof c_tpl);
+        card[11] = 0;
+        rg_handle_5204(&S, 0, card, (uint32_t)sizeof card);
+        show_p[10] = 0;
+        rg_handle_5201(&S, 0, show_p, (uint32_t)sizeof show_p);
+        CHECK(S.lane_cache[0].valid == 1 && (g_capture.flags & RG_F_LANE_VALID) != 0 &&
+              S.c_lc_clear == 1,
+              "f5-9.6a: new route cards survive and first window HITs");
+
+        /* 9.6 (b) worst-case: NO rg_on_tick ran during 2 min silence, 5204 arrives first */
+        memset(&S, 0, sizeof S);
+        g_test_mono_ms = 1000u;
+        rg_handle_5201(&S, 0, st1, (uint32_t)sizeof st1);
+        S.lane_cache[7].valid = 1;
+        S.lane_cache[7].lane8[0] = 0x01;
+        rg_hide(&S, 0, 2); /* arms at 1000 */
+        g_test_mono_ms = 121000u; /* jump straight +2 min with NO on_tick */
+        memcpy(card, c_tpl, sizeof c_tpl);
+        card[11] = 0;
+        rg_handle_5204(&S, 0, card, (uint32_t)sizeof card);
+        CHECK(S.c_lc_clear == 1 && S.lane_cache[7].valid == 0 && S.lane_cache[0].valid == 1,
+              "f5-9.6b: 5204 expires old cache FIRST, then stores new card (clear=%u old=%u new=%u)",
+              (unsigned)S.c_lc_clear, (unsigned)S.lane_cache[7].valid,
+              (unsigned)S.lane_cache[0].valid);
+        show_p[10] = 0;
+        rg_handle_5201(&S, 0, show_p, (uint32_t)sizeof show_p);
+        CHECK((g_capture.flags & RG_F_LANE_VALID) != 0 && S.c_lc_clear == 1,
+              "f5-9.6b: first 5201 does NOT wipe new card, window HITs");
+        g_test_mono_ms = 0u;
+    }
+
+    /* ---- 10. v3func5 Feature 3: t=8 split by first-frame 0x03 ---- */
+    {
+        /* 5202: idx=2, type=8 (MT_OFF_RAMP) */
+        static const uint8_t m2_t8[] = {
+            0x00, 0x06, 0x00, 0x01, 0x00, 0x02,
+            0x00, 0x05, 0x00, 0x03, 0x08,
+        };
+        /* 5202: idx=3, type=8 */
+        static const uint8_t m3_t8[] = {
+            0x00, 0x06, 0x00, 0x01, 0x00, 0x03,
+            0x00, 0x05, 0x00, 0x03, 0x08,
+        };
+        /* 5202: idx=4, type=8 */
+        static const uint8_t m4_t8[] = {
+            0x00, 0x06, 0x00, 0x01, 0x00, 0x04,
+            0x00, 0x05, 0x00, 0x03, 0x08,
+        };
+        /* 5201: st=1, 0x03="匝道\0", 0x0A=500m, 0x0D=[2] */
+        static const uint8_t p_ramp[] = {
+            0x00, 0x05, 0x00, 0x01, 0x01,
+            0x00, 0x0B, 0x00, 0x03, 0xE5, 0x8C, 0x9D, 0xE9, 0x81, 0x93, 0x00,
+            0x00, 0x08, 0x00, 0x0A, 0x00, 0x00, 0x01, 0xF4,
+            0x00, 0x06, 0x00, 0x0D, 0x00, 0x02,
+        };
+        /* 5201: st=1, 0x03="S11海滨大道辅路\0", 0x0A=17851m, 0x0D=[3] */
+        static const uint8_t p_named[] = {
+            0x00, 0x05, 0x00, 0x01, 0x01,
+            0x00, 0x1A, 0x00, 0x03,
+            0x53, 0x31, 0x31, 0xE6, 0xB5, 0xB7, 0xE6, 0xBB, 0xA8,
+            0xE5, 0xA4, 0xA7, 0xE9, 0x81, 0x93, 0xE8, 0xBE, 0x85,
+            0xE8, 0xB7, 0xAF, 0x00,
+            0x00, 0x08, 0x00, 0x0A, 0x00, 0x00, 0x45, 0xBB,
+            0x00, 0x06, 0x00, 0x0D, 0x00, 0x03,
+        };
+        /* 5201: same maneuver 3, 9s later 0x03 flips to "匝道\0" -> MUST NOT flip icon! */
+        static const uint8_t p_named_flip[] = {
+            0x00, 0x05, 0x00, 0x01, 0x01,
+            0x00, 0x0B, 0x00, 0x03, 0xE5, 0x8C, 0x9D, 0xE9, 0x81, 0x93, 0x00,
+            0x00, 0x08, 0x00, 0x0A, 0x00, 0x00, 0x44, 0x00,
+            0x00, 0x06, 0x00, 0x0D, 0x00, 0x03,
+        };
+        /* 5201: st=1, NO 0x03 TLV, 0x0A=300m, 0x0D=[4] -> fallback 7 */
+        static const uint8_t p_no03[] = {
+            0x00, 0x05, 0x00, 0x01, 0x01,
+            0x00, 0x08, 0x00, 0x0A, 0x00, 0x00, 0x01, 0x2C,
+            0x00, 0x06, 0x00, 0x0D, 0x00, 0x04,
+        };
+        int k, n18;
+
+        memset(&S, 0, sizeof S);
+        rg_handle_5202(&S, 0, m2_t8, (uint32_t)sizeof m2_t8);
+        rg_handle_5202(&S, 0, m3_t8, (uint32_t)sizeof m3_t8);
+        rg_handle_5202(&S, 0, m4_t8, (uint32_t)sizeof m4_t8);
+
+        /* (a) 0x03 == "匝道" -> glyph 7 */
+        g_diag_capture_n = 0;
+        rg_handle_5201(&S, 0, p_ramp, (uint32_t)sizeof p_ramp);
+        n18 = 0;
+        for (k = 0; k < g_diag_capture_n; k++)
+            if (g_diag_capture[k].stage == 18) n18++;
+        CHECK(g_capture.icon == 7u && n18 == 1,
+              "f3-t8: 0x03='匝道' -> icon=7, 1x T8 diag (got icon=%u n18=%d)",
+              (unsigned)g_capture.icon, n18);
+
+        /* (b) 0x03 == "S11海滨大道辅路" -> glyph 5 */
+        g_diag_capture_n = 0;
+        rg_handle_5201(&S, 0, p_named, (uint32_t)sizeof p_named);
+        n18 = 0;
+        for (k = 0; k < g_diag_capture_n; k++)
+            if (g_diag_capture[k].stage == 18) n18++;
+        CHECK(g_capture.icon == 5u && n18 == 1,
+              "f3-t8: 0x03='S11海滨大道辅路' -> icon=5, 1x T8 diag (got icon=%u n18=%d)",
+              (unsigned)g_capture.icon, n18);
+
+        /* (c) subsequent 0x03 flip to "匝道" inside same maneuver MUST keep icon=5 */
+        g_diag_capture_n = 0;
+        rg_handle_5201(&S, 0, p_named_flip, (uint32_t)sizeof p_named_flip);
+        n18 = 0;
+        for (k = 0; k < g_diag_capture_n; k++)
+            if (g_diag_capture[k].stage == 18) n18++;
+        CHECK(g_capture.icon == 5u && n18 == 0,
+              "f3-t8: flip to '匝道' inside same maneuver stays icon=5, 0 new T8 (got icon=%u n18=%d)",
+              (unsigned)g_capture.icon, n18);
+
+        /* (d) missing 0x03 on new maneuver -> fallback glyph 7 */
+        g_diag_capture_n = 0;
+        rg_handle_5201(&S, 0, p_no03, (uint32_t)sizeof p_no03);
+        n18 = 0;
+        for (k = 0; k < g_diag_capture_n; k++)
+            if (g_diag_capture[k].stage == 18) n18++;
+        CHECK(g_capture.icon == 7u && n18 == 1,
+              "f3-t8: missing 0x03 -> fallback icon=7, 1x T8 diag (got icon=%u n18=%d)",
+              (unsigned)g_capture.icon, n18);
+    }
+
+    printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASS",
+           failures, failures == 1 ? "" : "s");
+    return failures ? 1 : 0;
+}

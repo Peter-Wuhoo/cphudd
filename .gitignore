@@ -1,0 +1,26 @@
+# Firmware images & factory binaries (store in Google Drive, never commit)
+svp.bin
+svp.bin.md5
+*.so
+*.so.*
+cphudd.new
+hidden/
+base/
+output-flash/
+
+# Compiled binaries & build artifacts
+pkg/blob_arm.bin
+pkg/blob_arm.elf
+pkg/blob_arm.meta.json
+*.o
+*.elf
+*.exe
+*.pdb
+
+# Test logs, road-test archives & videos
+*.output.txt
+*.selftest.txt
+*.zip
+*.MOV
+*.mp4
+*.log
