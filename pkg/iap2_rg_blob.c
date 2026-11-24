@@ -184,6 +184,15 @@ struct rg_lane_slot {
     uint8_t lane8[8];          /* 0x725d payload verbatim, already translated */
 };
 
+/* v3func6 (Item 1): keyed maneuver ring (replaces flat mtype[32]/mknown[32]).
+ * Baidu Maps allocates incrementing ManeuverIndex past 31 within ~18 min;
+ * flat indexing dropped idx >= 32 and froze the HUD arrow on idx 31. */
+struct rg_maneuver_slot {
+    uint16_t key;
+    uint8_t  type;
+    uint8_t  valid;
+};
+
 struct rg_state {
     uint8_t  visible;          /* guidance currently shown on HUD */
     uint8_t  rg_state;         /* last RouteGuidanceState (0x5201 id 1) */
@@ -198,8 +207,8 @@ struct rg_state {
                                 * indexed by fidx, so the width must be right. */
     uint32_t dist_next_m;      /* 0x5201 id 0x0A */
     int32_t  cur_index;        /* selected maneuver index, -1 = none */
-    uint8_t  mtype[RG_MAX_MANEUVER];   /* 0x5202 cache: index -> ManeuverType */
-    uint8_t  mknown[RG_MAX_MANEUVER];
+    struct rg_maneuver_slot mring[RG_MAX_MANEUVER]; /* 0x5202 keyed ring */
+    uint32_t m_wr;             /* next write slot in mring */
     uint8_t  lane_valid;       /* lane8 holds a real 0x725d payload */
     uint8_t  lane8[8];         /* 0x725d verbatim: [slot x8] */
     /* v3func4b (2026-11-16 13:30): lane-guidance state routed to the daemon
@@ -690,28 +699,76 @@ static uint32_t rg_now_ms(void) { return 0; }
 static uint32_t rg_mono_ms(void) { return g_test_mono_ms; }
 #endif /* !RG_HOST_TEST */
 
+/* v3func6 (Item 1): keyed maneuver ring helpers. */
+static void rg_m_clear(struct rg_state *s)
+{
+    uint32_t i;
+    for (i = 0; i < (uint32_t)RG_MAX_MANEUVER; i++) {
+        s->mring[i].valid = 0u;
+        s->mring[i].key = 0u;
+        s->mring[i].type = 0u;
+    }
+    s->m_wr = 0u;
+}
+
+static int rg_m_find(const struct rg_state *s, uint16_t key, uint8_t *type_out)
+{
+    uint32_t i;
+    for (i = 0; i < (uint32_t)RG_MAX_MANEUVER; i++) {
+        if (s->mring[i].valid && s->mring[i].key == key) {
+            if (type_out) *type_out = s->mring[i].type;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void rg_m_put(struct rg_state *s, uint16_t key, uint8_t type)
+{
+    uint32_t i, slot;
+    for (i = 0; i < (uint32_t)RG_MAX_MANEUVER; i++) {
+        if (s->mring[i].valid && s->mring[i].key == key) {
+            s->mring[i].type = type;
+            return;
+        }
+    }
+    slot = s->m_wr % (uint32_t)RG_MAX_MANEUVER;
+    s->mring[slot].key = key;
+    s->mring[slot].type = type;
+    s->mring[slot].valid = 1u;
+    s->m_wr = (slot + 1u) % (uint32_t)RG_MAX_MANEUVER;
+}
+
 /* v3func5 (Feature 5: lane flush defer): resolve an armed deferred cache
  * flush once RG_LC_FLUSH_DEFER_MS has elapsed, or cancel it on live activity
- * before expiry. Always call rg_lc_flush_tick() BEFORE storing/cancelling. */
-static void rg_lc_flush_tick(struct rg_state *s)
+ * before expiry. Always call rg_lc_flush_tick() BEFORE storing/cancelling.
+ * v3func6 (Item 3): return 1 when a state transition occurred so callers can
+ * emit an immediate LC10 record without waiting for the next 0x5204. */
+static int rg_lc_flush_tick(struct rg_state *s)
 {
     uint32_t now;
-    if (!s->lc_flush_at) return;
+    if (!s->lc_flush_at) return 0;
     now = rg_mono_ms();
-    if (!now) return;
+    if (!now) return 0;
     if ((uint32_t)(now - s->lc_flush_at) >= RG_LC_FLUSH_DEFER_MS) {
         s->lc_flush_at = 0u;
         rg_lane_clear(s);
+        rg_m_clear(s);
+        s->cur_index = -1;
         s->c_lc_clear_defer++;
+        return 1;
     }
+    return 0;
 }
 
-static void rg_lc_flush_spare(struct rg_state *s)
+static int rg_lc_flush_spare(struct rg_state *s)
 {
     if (s->lc_flush_at) {
         s->lc_flush_at = 0u;
         s->c_lc_spare++;
+        return 1;
     }
+    return 0;
 }
 
 #ifdef RG_HOST_TEST
@@ -725,21 +782,6 @@ static int rg_udp_emit(struct rg_state *s, const struct rg_pkt *pkt)
     g_capture_count++;
     return 1;
 }
-static void __attribute__((noinline))
-rg_diag_emit(uint32_t base, struct rg_state *s, uint8_t stage)
-{
-    (void)base; (void)s; (void)stage;
-}
-
-/* v3func4f (2026-11-19): capture diagnostic records so the host test can
- * check the stage-11/12 hex byte-for-byte.
- *
- * WHY THIS EXISTS. rg_dump_emit() used to sit inside #ifndef RG_HOST_TEST,
- * so on the desktop the whole dump path did not exist -- the brief's
- * acceptance test ("feed a known 0x5204, LG11 hex must equal the input")
- * was literally unrunnable. The function body is pure C and calls only
- * rg_diag_send(), so it is now compiled for both builds and this stub is
- * the only host-specific piece. */
 static struct rg_diag g_diag_capture[512];
 static int g_diag_capture_n;
 static void rg_diag_send(struct rg_state *s, const struct rg_diag *dg)
@@ -747,6 +789,26 @@ static void rg_diag_send(struct rg_state *s, const struct rg_diag *dg)
     (void)s;
     if (g_diag_capture_n < (int)(sizeof g_diag_capture / sizeof g_diag_capture[0]))
         g_diag_capture[g_diag_capture_n++] = *dg;
+}
+static void __attribute__((noinline))
+rg_diag_emit(uint32_t base, struct rg_state *s, uint8_t stage)
+{
+    (void)base;
+    if (stage == 10u && s) {
+        struct rg_diag dg;
+        rg_memset(&dg, 0, sizeof dg);
+        dg.magic = RG_DIAG_MAGIC;
+        dg.stage = 10u;
+        dg.c1 = s->c_lc_store;
+        dg.c2 = s->c_lc_spare;
+        dg.c4 = ((s->c_lc_clear_defer & 0xFFFFu) << 16) | (s->c_lc_clear_hard & 0xFFFFu);
+        dg.pkt = s->c_lc_hit;
+        dg.ok = s->c_lc_miss;
+        dg.err = s->c_lc_drop;
+        dg.hid_n = s->c_lc_clear;
+        dg.flags = (uint8_t)((s->lane_showing ? 1u : 0u) | (s->lc_flush_at ? 4u : 0u));
+        rg_diag_send(s, &dg);
+    }
 }
 #else
 static int rg_udp_emit(struct rg_state *s, const struct rg_pkt *pkt)
@@ -1209,9 +1271,10 @@ rg_t8_maybe_lock(struct rg_state *s, uint32_t base)
     uint8_t icon;
     uint32_t i, rl;
     (void)base;
+    uint8_t cur_mt = MT_NOT_SET;
     if (s->t8_locked || !s->t8_cur_valid) return;
-    if (s->cur_index < 0 || s->cur_index >= RG_MAX_MANEUVER) return;
-    if (!s->mknown[s->cur_index] || s->mtype[s->cur_index] != 8u) return;
+    if (s->cur_index < 0) return;
+    if (!rg_m_find(s, (uint16_t)s->cur_index, &cur_mt) || cur_mt != 8u) return;
 
     rl = s->t8_first_road_len;
     /* UTF-8 "匝道" = E5 8C 9D E9 81 93 (compared inline: no .rodata literal
@@ -1248,8 +1311,8 @@ static void rg_emit_if_changed(struct rg_state *s, uint32_t base)
     uint8_t t = MT_NOT_SET;
     uint16_t dist = 0;
     if (s->visible) {
-        if (s->cur_index >= 0 && s->cur_index < RG_MAX_MANEUVER && s->mknown[s->cur_index])
-            t = s->mtype[s->cur_index];
+        if (s->cur_index >= 0)
+            rg_m_find(s, (uint16_t)s->cur_index, &t);
         /* = rg_icon_for_type(t), evaluated on the base-relative map */
         icon = (t == MT_NOT_SET) ? HUD_ICON_STRAIGHT
                                  : (t < 54 ? rg_map_ptr(base)[t] : HUD_ICON_HIDE);
@@ -1396,8 +1459,8 @@ static void rg_hide(struct rg_state *s, uint32_t base, int reason)
 {
     int was = s->visible;
     uint8_t t = MT_NOT_SET;
-    if (s->cur_index >= 0 && s->cur_index < RG_MAX_MANEUVER && s->mknown[s->cur_index])
-        t = s->mtype[s->cur_index];
+    if (s->cur_index >= 0)
+        rg_m_find(s, (uint16_t)s->cur_index, &t);
     s->c_hid_n++;
     if (reason == 1) s->c_hid_t14++;
     else if (reason == 2) s->c_hid_st0++;
@@ -2177,7 +2240,8 @@ void rg_maybe_resub(uint32_t base)
 /* Entry from the iAP2TimerRunTick trampoline. */
 void rg_on_tick(uint32_t base)
 {
-    rg_lc_flush_tick(RG_STATE(base));
+    struct rg_state *s = RG_STATE(base);
+    if (rg_lc_flush_tick(s)) rg_diag_emit(base, s, 10);
     rg_maybe_resub(base);
 }
 
@@ -2360,7 +2424,7 @@ static const struct tlv *rg_find(const struct tlv *t, uint32_t n, uint16_t id)
 static void rg_pending_tick(struct rg_state *s, uint32_t base)
 {
     uint32_t now, d;
-    rg_lc_flush_tick(s);
+    if (rg_lc_flush_tick(s)) rg_diag_emit(base, s, 10);
     if (!s->c_hide_pending_at) return;
     now = rg_mono_ms();
     if (!now) return;
@@ -2407,7 +2471,10 @@ static void rg_handle_5201(struct rg_state *s, uint32_t base,
         s->c_lc_clear_hard++;
         s->lc_flush_at = 0u;
         s->rg_state = 0u;
+        rg_diag_emit(base, s, 10);
         rg_hide(s, base, 1);             /* hard end signal (TLV 0x14) */
+        rg_m_clear(s);
+        s->cur_index = -1;
         return;
     }
     if ((f = rg_find(t, n, 0x01)) && f->vlen >= 1) {
@@ -2458,11 +2525,11 @@ static void rg_handle_5201(struct rg_state *s, uint32_t base,
                     uint32_t cnt = fm->vlen / 2;
                     for (i = 0; i < cnt; i++) {
                         uint16_t idx = be16(fm->val + 2 * i);
-                        if (idx >= RG_MAX_MANEUVER) continue;
-                        if (!s->mknown[idx]) continue;
-                        if (s->mtype[idx] == MT_START_ROUTE ||
-                            s->mtype[idx] == MT_NOT_SET) continue;
-                        mt = s->mtype[idx];
+                        uint8_t tval;
+                        if (!rg_m_find(s, idx, &tval)) continue;
+                        if (tval == MT_START_ROUTE ||
+                            tval == MT_NOT_SET) continue;
+                        mt = tval;
                         break;
                     }
                 }
@@ -2495,7 +2562,7 @@ static void rg_handle_5201(struct rg_state *s, uint32_t base,
         }
         if (st == 1 || st == 2 || st == 5 || st == 6) {
             s->visible = 1;
-            rg_lc_flush_spare(s);
+            if (rg_lc_flush_spare(s)) rg_diag_emit(base, s, 10);
             if (s->c_hide_pending_at) {  /* v3func3: the pulse was a flash */
                 s->c_hide_pending_at = 0;
                 s->c_hid_sup++;
@@ -2544,11 +2611,11 @@ static void rg_handle_5201(struct rg_state *s, uint32_t base,
         int32_t sel = -1;
         for (i = 0; i < cnt; i++) {
             uint16_t idx = be16(f->val + 2 * i);
-            if (idx >= RG_MAX_MANEUVER) continue;
-            if (s->mknown[idx] &&
-                (s->mtype[idx] == MT_START_ROUTE || s->mtype[idx] == MT_NOT_SET))
+            uint8_t mt;
+            if (rg_m_find(s, idx, &mt) &&
+                (mt == MT_START_ROUTE || mt == MT_NOT_SET))
                 continue;
-            sel = idx;
+            sel = (int32_t)idx;
             break;
         }
         if (sel >= 0) {
@@ -2586,9 +2653,8 @@ static void rg_handle_5201(struct rg_state *s, uint32_t base,
     {
         uint8_t mt = 0xFFu;
         int trig = 0;
-        if (s->cur_index >= 0 && s->cur_index < RG_MAX_MANEUVER &&
-            s->mknown[s->cur_index])
-            mt = s->mtype[s->cur_index];
+        if (s->cur_index >= 0)
+            rg_m_find(s, (uint16_t)s->cur_index, &mt);
         if (!s->c_d_first_done) trig = 1;
         else if (s->cur_index != s->c_d_last_index) trig = 1;
         else if (mt != s->c_d_last_mtype) trig = 1;
@@ -2623,10 +2689,7 @@ static void rg_handle_5202(struct rg_state *s, uint32_t base,
     if (!s->visible) s->c_upd5202_hidden++;   /* v3func2: is the distance stream still alive while hidden? */
     if (fi && ft && fi->vlen >= 2 && ft->vlen >= 1) {
         uint16_t idx = be16(fi->val);
-        if (idx < RG_MAX_MANEUVER) {
-            s->mtype[idx] = ft->val[0];
-            s->mknown[idx] = 1;
-        }
+        rg_m_put(s, idx, ft->val[0]);
     }
     rg_t8_maybe_lock(s, base);
     rg_emit_if_changed(s, base);
@@ -2638,7 +2701,7 @@ static void rg_handle_5204(struct rg_state *s, uint32_t base,
     /* v3func5 (Feature 5: lane flush defer): check deferred-flush expiry
      * BEFORE parsing/storing the incoming card so an already-expired old
      * route is flushed first and can never wipe the newly stored card. */
-    rg_lc_flush_tick(s);
+    if (rg_lc_flush_tick(s)) rg_diag_emit(base, s, 10);
 
     /* v3func4e (2026-11-18): 8 -> 16 TLV slots.
      *

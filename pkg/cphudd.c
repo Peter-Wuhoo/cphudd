@@ -292,7 +292,7 @@ static void storm_guard(void)
  * string so a diff of the two lines reads as a suffix, not a rewrite. */
 #define CPHUDD_BUILD "pkg-v1rev-fix3+ld+diag9+blobv2diag+logsplit+v3diag2kfb+usblog+sdcopy2+v3func3u+HOTREPLAY"
 #else
-#define CPHUDD_BUILD "pkg-v1rev-fix3+ld+diag9+blobv2diag+logsplit+v3diag2kfb+usblog+sdcopy2+v3func5"
+#define CPHUDD_BUILD "pkg-v1rev-fix3+ld+diag9+blobv2diag+logsplit+v3diag2kfb+usblog+sdcopy2+v3func6"
 #endif
 #endif
 #define CPHUDD_HOT_DST  "/tmp/cphudd.hot"
@@ -804,12 +804,20 @@ static void send_lane(const uint8_t lane8[8])
     struct rmt_param p; param_reset(&p); param_bytes(&p, lane8, 8);
     rmt_send(0x725d, &p);
 }
-static void send_hide(void)
+/* v3func6 (Item 4): only emit all-zero 725d on hide when a lane was actually
+ * on screen (clear_lane != 0). Startup/replay/cycle callers still use
+ * send_hide() which passes clear_lane=1 to claim/clear the HUD layer. */
+static void send_hide_ex(int clear_lane)
 {
     static const uint8_t zero8[8] = { 0 };
     send_arrow(0);
     send_distance(0);
-    send_lane(zero8);
+    if (clear_lane)
+        send_lane(zero8);
+}
+static void send_hide(void)
+{
+    send_hide_ex(1);
 }
 static void send_u8_cmd(uint16_t cmd, uint8_t v)
 {
@@ -1194,7 +1202,17 @@ struct shown_state {
     uint8_t  lane_valid;
     uint8_t  lane8[8];
     long     lane_sent_ms;   /* v3func5: ms timestamp of last 725d send (1 Hz resend) */
+    uint8_t  lane_knock;     /* v3func6 (Item 7): 1 while 725e is temporarily knocked to 900 m */
 };
+
+/* v3func6 (Item 7): HUD lane-row knock rule (gateprobe1 verified 2026-11-24).
+ * The Mazda/SVP HUD draws ONLY lane arrows + speed (no distance text, no turn
+ * arrow) in the 301-1000 m band, and blanks the whole card above ~1000 m.
+ * Only when lane_valid==1 and real distance > 1000 m, forward 900 m on 725e
+ * to open the lane band; restore real distance immediately on <=1000 m or
+ * lane clear. */
+#define RG_LANE_KNOCK_THRESH 1000u
+#define RG_LANE_KNOCK_DIST   900u
 
 /* v3func4: recorder lives with the replay harness further down, but every
  * frame goes through apply_frame(), so it needs the declaration here. */
@@ -1258,7 +1276,7 @@ static void apply_frame(const struct rg_pkt *pkt, struct shown_state *sh)
 
     if (!(pkt->flags & RG_F_VISIBLE)) {
         if (sh->active) {
-            send_hide();
+            send_hide_ex(sh->lane_valid ? 1 : 0);
             sh->active = 0;
 #ifndef RG_NO_LANE_FWD
             /* v3func4g-fix1 (2026-11-22, Muse brief §4.2): send_hide() has
@@ -1269,15 +1287,38 @@ static void apply_frame(const struct rg_pkt *pkt, struct shown_state *sh)
              * the row blank until the pattern happens to change. */
             sh->lane_valid = 0;
             sh->lane_sent_ms = 0;
+            if (sh->lane_knock) {
+                dlog("lane: knock OFF (hide)");
+                sh->lane_knock = 0;
+            }
             memset(sh->lane8, 0, 8);
 #endif
         }
         return;
     }
-    if (!sh->active || sh->icon != pkt->icon)
-        send_arrow(pkt->icon);
-    if (!sh->active || sh->dist != pkt->distance_m)
-        send_distance(pkt->distance_m);
+    {
+        uint16_t eff_dist = pkt->distance_m;
+#ifndef RG_NO_LANE_FWD
+        uint8_t knock_now = ((pkt->flags & RG_F_LANE_VALID) &&
+                             pkt->distance_m > RG_LANE_KNOCK_THRESH) ? 1u : 0u;
+        if (knock_now)
+            eff_dist = RG_LANE_KNOCK_DIST;
+        if (knock_now != sh->lane_knock) {
+            if (knock_now)
+                dlog("lane: knock ON dist=%u->%u",
+                     (unsigned)pkt->distance_m, (unsigned)eff_dist);
+            else
+                dlog("lane: knock OFF dist=%u->%u",
+                     (unsigned)RG_LANE_KNOCK_DIST, (unsigned)eff_dist);
+            sh->lane_knock = knock_now;
+        }
+#endif
+        if (!sh->active || sh->icon != pkt->icon)
+            send_arrow(pkt->icon);
+        if (!sh->active || sh->dist != eff_dist)
+            send_distance(eff_dist);
+        sh->dist = eff_dist;
+    }
     /* v3func4 (2026-11-16): lane forwarding is ON. The blob now sends the
      * real 0x725d payload (8 bytes, one per lane, 0x00 empty / 0x16 lane
      * present / 0x01 recommended) instead of the withdrawn 24-byte triple,
@@ -1331,7 +1372,6 @@ static void apply_frame(const struct rg_pkt *pkt, struct shown_state *sh)
         * 4/5 verdict, and a contaminated verdict is worse than none. */
     sh->active = 1;
     sh->icon = pkt->icon;
-    sh->dist = pkt->distance_m;
 }
 
 #ifndef RG_NO_LANE_FWD
@@ -2671,6 +2711,68 @@ static int run_cycle(void)
  * Mirrors find_hot_image()'s mount scan so it lands on the same stick the
  * logs go to. Read-only: the file is never deleted, the owner decides. */
 /* ------------------------------------------------------------------ */
+/* v3func6 (Item 5): probe devicemgr TCP 127.0.0.1:30101 readiness instead of
+ * sleeping a blind 20 s on every boot/reboot. Returns 1 when a non-blocking
+ * connect completes cleanly, 0 otherwise. */
+#define DEVICEMGR_TCP_PORT 30101u
+#define SETTLE_MAX_SEC     20
+
+static int devicemgr_port_ready(uint16_t port)
+{
+    int s, fl, r, err = 0;
+    socklen_t elen = sizeof err;
+    struct sockaddr_in sa;
+    struct pollfd pfd;
+
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return 0;
+    fl = fcntl(s, F_GETFL, 0);
+    if (fl >= 0) fcntl(s, F_SETFL, fl | O_NONBLOCK);
+
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    r = connect(s, (struct sockaddr *)&sa, sizeof sa);
+    if (r == 0) { close(s); return 1; }
+    if (errno != EINPROGRESS) { close(s); return 0; }
+
+    pfd.fd = s; pfd.events = POLLOUT; pfd.revents = 0;
+    r = poll(&pfd, 1, 200);
+    if (r > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP))) {
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
+            close(s);
+            return 1;
+        }
+    }
+    close(s);
+    return 0;
+}
+
+static int settle_wait_ready(uint16_t port, int max_sec)
+{
+    long t0 = rp_ms();
+    long limit_ms = (long)max_sec * 1000L;
+    long elapsed = 0;
+
+    dlog("main: settle probe 127.0.0.1:%u (limit %ds)", (unsigned)port, max_sec);
+    for (;;) {
+        if (devicemgr_port_ready(port)) {
+            elapsed = rp_ms() - t0;
+            if (elapsed < 0) elapsed = 0;
+            dlog("main: settle ready in %ldms (limit %ds)", elapsed, max_sec);
+            return 1;
+        }
+        elapsed = rp_ms() - t0;
+        if (elapsed >= limit_ms) {
+            dlog("main: settle timeout after %ds", max_sec);
+            return 0;
+        }
+        usleep(500 * 1000);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = "default(daemon)";
@@ -2717,8 +2819,7 @@ int main(int argc, char **argv)
     if (argc < 2 || argv[1][0] == '-' ||
         strcmp(argv[1], "cycle") == 0 ||
         strcmp(argv[1], "daemon") == 0) {
-        dlog("main: settle delay 20s");
-        sleep(20);
+        settle_wait_ready(DEVICEMGR_TCP_PORT, SETTLE_MAX_SEC);
     }
     /* AFTER the settle delay, so the USB stick has time to mount. */
     hot_loader(argv);
@@ -2953,9 +3054,9 @@ static int ls_choose_round(const char *dir)
  * stick shows up. Bounded to ~10 min so a missing stick cannot spin.
  * ================================================================== */
 #define SDCOPY_DIRNAME "cphudd-sdlogs"
-#define SDCOPY_INTERVAL 30          /* seconds between incremental passes */
+#define SDCOPY_INTERVAL 180         /* v3func6 (Item 2): 30s -> 180s between incremental passes */
 
-static time_t g_sdcopy_last;        /* 30 s throttle */
+static time_t g_sdcopy_last;        /* 180 s throttle */
 static int    g_sdcopy_runs;        /* passes that actually copied something */
 
 /* Same /proc/mounts parsing as ls_find_mount, but selects by a substring
@@ -3014,11 +3115,10 @@ static long file_size_of(const char *p)
     return n;
 }
 
-/* Copy one file, but only when the source has GROWN since the last pass.
- * That makes repeated passes cheap and still lets the CURRENT round's log
- * (which is still being appended on the SD card) arrive at the stick.
- * fsync because tfat without sync loses data at power-off (the lesson
- * that made pkg 7 survivable). */
+/* v3func6 (Item 2): incremental tail append when dst already exists and
+ * src has grown, avoiding 74 MB/trip full rewrites of cphudd-maps.txt.
+ * If dst is missing or empty, writes from offset 0 as before.
+ * fsync because tfat without sync loses data at power-off. */
 static int sdcopy_file(const char *src, const char *dst, long *bytes)
 {
     FILE *fi, *fo;
@@ -3026,13 +3126,19 @@ static int sdcopy_file(const char *src, const char *dst, long *bytes)
     size_t n;
     long total = 0;
     long ssz = file_size_of(src);
+    long dsz = file_size_of(dst);
 
     if (ssz < 0) return 0;
-    if (ssz <= file_size_of(dst)) return 0;     /* nothing new */
+    if (ssz <= dsz) return 0;                   /* nothing new */
 
     fi = fopen(src, "rb");
     if (!fi) return 0;
-    fo = fopen(dst, "wb");
+    if (dsz > 0) {
+        if (fseek(fi, dsz, SEEK_SET) != 0) { fclose(fi); return 0; }
+        fo = fopen(dst, "ab");
+    } else {
+        fo = fopen(dst, "wb");
+    }
     if (!fo) { fclose(fi); return 0; }
     while ((n = fread(buf, 1, sizeof buf, fi)) > 0) {
         if (fwrite(buf, 1, n, fo) != n) {
@@ -3103,14 +3209,15 @@ static int sdcopy_try_mount(const char *dev)
 }
 
 /* Copy every cphudd* file from srcdir into outdir. Returns count, -1 if
- * srcdir cannot be opened. */
-static int sdcopy_from_dir(const char *srcdir, const char *outdir)
+ * srcdir cannot be opened. v3func6 (Item 2): accumulate delta bytes and
+ * suppress routine per-file log spam after pass 1. */
+static int sdcopy_from_dir(const char *srcdir, const char *outdir, long *total_out)
 {
     char src[720], dst[760];
     DIR *d;
     struct dirent *e;
     int n = 0;
-    long bytes;
+    long bytes, sum = 0;
 
     d = opendir(srcdir);
     if (!d) return -1;
@@ -3120,11 +3227,14 @@ static int sdcopy_from_dir(const char *srcdir, const char *outdir)
         snprintf(dst, sizeof dst, "%s/%s", outdir, e->d_name);
         bytes = 0;
         if (sdcopy_file(src, dst, &bytes)) {
-            dlog("sdcopy: %s (%ld B)", dst, bytes);
+            if (g_sdcopy_runs == 0)
+                dlog("sdcopy: %s (+%ld B)", dst, bytes);
+            sum += bytes;
             n++;
         }
     }
     closedir(d);
+    if (total_out) *total_out = sum;
     return n;
 }
 
@@ -3134,11 +3244,8 @@ static void sdcopy_pass(void)
     char devs[16][32];
     time_t now = time(NULL);
     int ndev, i, n = 0;
+    long total_bytes = 0;
 
-    /* 30 s between passes: the current round's log is still being appended
-     * on the SD card, so a single early copy would only ever bring out the
-     * PREVIOUS rounds. sdcopy_file skips files that have not grown, so a
-     * steady-state pass costs a handful of stat() calls and no I/O. */
     if (g_sdcopy_last && now - g_sdcopy_last < SDCOPY_INTERVAL) return;
     g_sdcopy_last = now;
 
@@ -3150,16 +3257,13 @@ static void sdcopy_pass(void)
 
     /* Path A: the card is already mounted (the 15:10 round's case). */
     if (ls_find_by_keyword(sd, sizeof sd, "sdcard", 0)) {
-        n = sdcopy_from_dir(sd, outdir);
+        n = sdcopy_from_dir(sd, outdir, &total_bytes);
         if (n < 0) {
             dlog("sdcopy: cannot open %s -- will retry", sd);
             n = 0;
         }
     } else {
-        /* Path B: no sdcard mount (the 15:50 round's case). Scan the
-         * devices ourselves and try a READ-ONLY mount of each one that is
-         * not already in use. Always log what was found, so a missing card
-         * is distinguishable from a failed mount. */
+        /* Path B: no sdcard mount (the 15:50 round's case). */
         ndev = ls_sd_devices(devs, 16);
         dlog("sdcopy: no sdcard mount; %d /dev/sd* device(s) present", ndev);
         mkdir(SDCOPY_MNT, 0755);
@@ -3169,7 +3273,7 @@ static void sdcopy_pass(void)
                 continue;
             }
             if (!sdcopy_try_mount(devs[i])) continue;
-            n = sdcopy_from_dir(SDCOPY_MNT, outdir);
+            n = sdcopy_from_dir(SDCOPY_MNT, outdir, &total_bytes);
             if (n < 0) n = 0;
             umount2(SDCOPY_MNT, MNT_DETACH);
             if (n == 0)
@@ -3179,8 +3283,8 @@ static void sdcopy_pass(void)
 
     if (n > 0) {
         g_sdcopy_runs++;
-        dlog("sdcopy: pass %d brought %d file(s) out -> %s (sdcopy 版)",
-             g_sdcopy_runs, n, outdir);
+        dlog("sdcopy: pass %d updated %d file(s) (+%ld B) -> %s (sdcopy-inc)",
+             g_sdcopy_runs, n, total_bytes, outdir);
     }
 }
 

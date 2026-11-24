@@ -675,6 +675,178 @@ int main(void)
               (unsigned)g_capture.icon, n18);
     }
 
+    /* ==================================================================
+     * v3func6 Item 1: keyed maneuver ring (40-maneuver route + Baidu
+     * 2026-11-23 replay past idx 31 + new-route clear + START_ROUTE skip
+     * + t=8 lock above idx 32).
+     * ================================================================== */
+    {
+        uint8_t m_pkt[11];
+        uint8_t u_pkt[24];
+        static const uint8_t types[5] = { 1u, 2u, 3u, 8u, 53u };
+        static const uint8_t want_ic[5] = { 2u, 3u, 1u, 7u, 20u };
+        int idx, ok_all = 1;
+
+        memset(&S, 0, sizeof S);
+        g_test_mono_ms = 50000u;
+
+        /* 1a: 40-maneuver synthetic route (idx 0..39) */
+        for (idx = 0; idx < 40; idx++) {
+            uint8_t mt = types[idx % 5];
+            uint8_t exp = want_ic[idx % 5];
+            /* 5202: TLV 0x01 (idx u16 BE) + TLV 0x03 (mtype u8) */
+            m_pkt[0]=0x00; m_pkt[1]=0x06; m_pkt[2]=0x00; m_pkt[3]=0x01;
+            m_pkt[4]=(uint8_t)(idx >> 8); m_pkt[5]=(uint8_t)(idx & 0xFF);
+            m_pkt[6]=0x00; m_pkt[7]=0x05; m_pkt[8]=0x00; m_pkt[9]=0x03; m_pkt[10]=mt;
+            rg_handle_5202(&S, 0, m_pkt, 11u);
+            /* 5201: st=1, 0x0A=500m, 0x0D=[idx] */
+            u_pkt[0]=0x00; u_pkt[1]=0x05; u_pkt[2]=0x00; u_pkt[3]=0x01; u_pkt[4]=0x01;
+            u_pkt[5]=0x00; u_pkt[6]=0x08; u_pkt[7]=0x00; u_pkt[8]=0x0A;
+            u_pkt[9]=0; u_pkt[10]=0; u_pkt[11]=0x01; u_pkt[12]=0xF4;
+            u_pkt[13]=0x00; u_pkt[14]=0x06; u_pkt[15]=0x00; u_pkt[16]=0x0D;
+            u_pkt[17]=(uint8_t)(idx >> 8); u_pkt[18]=(uint8_t)(idx & 0xFF);
+            rg_handle_5201(&S, 0, u_pkt, 19u);
+            if (g_capture.icon != exp) ok_all = 0;
+        }
+        CHECK(ok_all && S.cur_index == 39,
+              "v6-i1a: 40-maneuver route idx 0..39 all icons match, no freeze at 32 (cur=%d)",
+              (int)S.cur_index);
+
+        /* 1b: Baidu 2026-11-23 replay: idx 28..31 t=53 (icon=20), then 32 t=1 (icon=2),
+         * 33 t=8 (icon=7), 34 t=2 (icon=3) */
+        memset(&S, 0, sizeof S);
+        {
+            static const struct { uint16_t idx; uint8_t mt; uint8_t ic; } seq[] = {
+                {28, 53, 20}, {29, 53, 20}, {30, 53, 20}, {31, 53, 20},
+                {32, 1, 2},   {33, 8, 7},   {34, 2, 3}
+            };
+            unsigned k;
+            int baidu_ok = 1;
+            for (k = 0; k < sizeof seq / sizeof seq[0]; k++) {
+                m_pkt[0]=0; m_pkt[1]=6; m_pkt[2]=0; m_pkt[3]=1;
+                m_pkt[4]=(uint8_t)(seq[k].idx >> 8); m_pkt[5]=(uint8_t)(seq[k].idx & 0xFF);
+                m_pkt[6]=0; m_pkt[7]=5; m_pkt[8]=0; m_pkt[9]=3; m_pkt[10]=seq[k].mt;
+                rg_handle_5202(&S, 0, m_pkt, 11u);
+                u_pkt[0]=0; u_pkt[1]=5; u_pkt[2]=0; u_pkt[3]=1; u_pkt[4]=1;
+                u_pkt[5]=0; u_pkt[6]=8; u_pkt[7]=0; u_pkt[8]=0x0A;
+                u_pkt[9]=0; u_pkt[10]=0; u_pkt[11]=0x01; u_pkt[12]=0x2C;
+                u_pkt[13]=0; u_pkt[14]=6; u_pkt[15]=0; u_pkt[16]=0x0D;
+                u_pkt[17]=(uint8_t)(seq[k].idx >> 8); u_pkt[18]=(uint8_t)(seq[k].idx & 0xFF);
+                rg_handle_5201(&S, 0, u_pkt, 19u);
+                if (g_capture.icon != seq[k].ic) baidu_ok = 0;
+            }
+            CHECK(baidu_ok && g_capture.icon == 3u && S.cur_index == 34,
+                  "v6-i1b: Baidu 17:41 replay idx 28..34 transitions 20->2->7->3 (last icon=%u cur=%d)",
+                  (unsigned)g_capture.icon, (int)S.cur_index);
+        }
+
+        /* 1c: START_ROUTE skip & unknown fallback above idx 32 */
+        {
+            /* idx 50 = START_ROUTE(11), idx 51 = LEFT(1) */
+            m_pkt[0]=0; m_pkt[1]=6; m_pkt[2]=0; m_pkt[3]=1; m_pkt[4]=0; m_pkt[5]=50;
+            m_pkt[6]=0; m_pkt[7]=5; m_pkt[8]=0; m_pkt[9]=3; m_pkt[10]=MT_START_ROUTE;
+            rg_handle_5202(&S, 0, m_pkt, 11u);
+            m_pkt[5]=51; m_pkt[10]=1;
+            rg_handle_5202(&S, 0, m_pkt, 11u);
+            /* 5201 with 0x0D=[50, 51] -> must skip 50 and pick 51 (icon=2) */
+            u_pkt[0]=0; u_pkt[1]=5; u_pkt[2]=0; u_pkt[3]=1; u_pkt[4]=1;
+            u_pkt[5]=0; u_pkt[6]=8; u_pkt[7]=0; u_pkt[8]=0x0A;
+            u_pkt[9]=0; u_pkt[10]=0; u_pkt[11]=0x01; u_pkt[12]=0x2C;
+            u_pkt[13]=0; u_pkt[14]=8; u_pkt[15]=0; u_pkt[16]=0x0D;
+            u_pkt[17]=0; u_pkt[18]=50; u_pkt[19]=0; u_pkt[20]=51;
+            rg_handle_5201(&S, 0, u_pkt, 21u);
+            CHECK(S.cur_index == 51 && g_capture.icon == 2u,
+                  "v6-i1c: START_ROUTE skip above 32 picks 51 icon=2 (cur=%d icon=%u)",
+                  (int)S.cur_index, (unsigned)g_capture.icon);
+
+            /* unknown idx 60 before 5202 -> fallback HUD_ICON_STRAIGHT (1) */
+            u_pkt[14]=6; u_pkt[17]=0; u_pkt[18]=60;
+            rg_handle_5201(&S, 0, u_pkt, 19u);
+            CHECK(S.cur_index == 60 && g_capture.icon == HUD_ICON_STRAIGHT,
+                  "v6-i1d: unknown idx 60 falls back to STRAIGHT (cur=%d icon=%u)",
+                  (int)S.cur_index, (unsigned)g_capture.icon);
+        }
+
+        /* 1e: hard end (0x14==0) clears maneuver ring */
+        {
+            static const uint8_t p_hard[] = {
+                0x00, 0x05, 0x00, 0x01, 0x01,
+                0x00, 0x05, 0x00, 0x14, 0x00
+            };
+            uint8_t dummy = 0;
+            rg_handle_5201(&S, 0, p_hard, (uint32_t)sizeof p_hard);
+            CHECK(!rg_m_find(&S, 51, &dummy) && S.cur_index == -1,
+                  "v6-i1e: hard end 0x14==0 clears maneuver ring (cur=%d)", (int)S.cur_index);
+        }
+    }
+
+    /* ==================================================================
+     * v3func6 Item 3: LC10 emitted immediately on spare / dclr / hclr
+     * transitions (without waiting for the next 0x5204).
+     * ================================================================== */
+    {
+        static const uint8_t p_st1[] = { 0x00, 0x05, 0x00, 0x01, 0x01 };
+        static const uint8_t p_st0[] = { 0x00, 0x05, 0x00, 0x01, 0x00 };
+        static const uint8_t p_st3[] = { 0x00, 0x05, 0x00, 0x01, 0x03 };
+        static const uint8_t p_hard[] = {
+            0x00, 0x05, 0x00, 0x01, 0x01,
+            0x00, 0x05, 0x00, 0x14, 0x00
+        };
+        int k, n10;
+        uint32_t last_c2 = 0, last_c4 = 0;
+
+        /* 3a: spare in 5201 -> immediate LC10 without any 5204 */
+        memset(&S, 0, sizeof S);
+        g_test_mono_ms = 1000u;
+        rg_handle_5201(&S, 0, p_st1, (uint32_t)sizeof p_st1);
+        rg_handle_5201(&S, 0, p_st0, (uint32_t)sizeof p_st0);
+        g_test_mono_ms = 1500u;
+        rg_handle_5201(&S, 0, p_st3, (uint32_t)sizeof p_st3); /* commits hide, arms defer */
+        g_diag_capture_n = 0;
+        g_test_mono_ms = 1508u;
+        rg_handle_5201(&S, 0, p_st1, (uint32_t)sizeof p_st1); /* spares defer! */
+        n10 = 0;
+        for (k = 0; k < g_diag_capture_n; k++) {
+            if (g_diag_capture[k].stage == 10u) {
+                n10++; last_c2 = g_diag_capture[k].c2; last_c4 = g_diag_capture[k].c4;
+            }
+        }
+        CHECK(n10 == 1 && last_c2 == 1u,
+              "v6-i3a: spare in 5201 emits immediate LC10 (n10=%d spare=%u)",
+              n10, (unsigned)last_c2);
+
+        /* 3b: dclr in rg_on_tick after 10 s expiry -> immediate LC10 */
+        rg_handle_5201(&S, 0, p_st0, (uint32_t)sizeof p_st0);
+        g_test_mono_ms = 2100u;
+        rg_handle_5201(&S, 0, p_st3, (uint32_t)sizeof p_st3); /* arms defer at 2100 */
+        g_diag_capture_n = 0;
+        g_test_mono_ms = 12500u;
+        rg_on_tick(0); /* triggers dclr */
+        n10 = 0;
+        for (k = 0; k < g_diag_capture_n; k++) {
+            if (g_diag_capture[k].stage == 10u) {
+                n10++; last_c4 = g_diag_capture[k].c4;
+            }
+        }
+        CHECK(n10 == 1 && ((last_c4 >> 16) & 0xFFFFu) == 1u,
+              "v6-i3b: dclr in rg_on_tick emits immediate LC10 (n10=%d dclr=%u)",
+              n10, (unsigned)((last_c4 >> 16) & 0xFFFFu));
+
+        /* 3c: hclr on TLV 0x14 == 0 -> immediate LC10 */
+        rg_handle_5201(&S, 0, p_st1, (uint32_t)sizeof p_st1);
+        g_diag_capture_n = 0;
+        rg_handle_5201(&S, 0, p_hard, (uint32_t)sizeof p_hard);
+        n10 = 0;
+        for (k = 0; k < g_diag_capture_n; k++) {
+            if (g_diag_capture[k].stage == 10u) {
+                n10++; last_c4 = g_diag_capture[k].c4;
+            }
+        }
+        CHECK(n10 == 1 && (last_c4 & 0xFFFFu) == 1u,
+              "v6-i3c: hclr on 0x14==0 emits immediate LC10 (n10=%d hclr=%u)",
+              n10, (unsigned)(last_c4 & 0xFFFFu));
+    }
+
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASS",
            failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;

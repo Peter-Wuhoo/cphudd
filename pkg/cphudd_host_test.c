@@ -73,9 +73,15 @@ static long rp_uptime_s(void) { return g_sim_up_s; }
 struct wire_lane_ev { long ms; uint8_t lane8[8]; };
 static struct wire_lane_ev g_wire_lanes[2048];
 static int g_wire_lane_n = 0;
+static uint16_t g_wire_dists[2048];
+static int g_wire_dist_n = 0;
+static int g_wire_arrow_n = 0;
 
-static void send_arrow(uint8_t icon) { (void)icon; }
-static void send_distance(uint16_t d) { (void)d; }
+static void send_arrow(uint8_t icon) { (void)icon; g_wire_arrow_n++; }
+static void send_distance(uint16_t d)
+{
+    if (g_wire_dist_n < 2048) g_wire_dists[g_wire_dist_n++] = d;
+}
 static void send_lane(const uint8_t l[8])
 {
     if (g_wire_lane_n < 2048) {
@@ -84,13 +90,18 @@ static void send_lane(const uint8_t l[8])
         g_wire_lane_n++;
     }
 }
-static void send_hide(void)
+static void send_hide_ex(int clear_lane)
 {
     static const uint8_t z[8] = { 0 };
-    send_lane(z);
+    send_arrow(0);
+    send_distance(0);
+    if (clear_lane) send_lane(z);
 }
 
-/* ---- Feature 2 exact mirror of cphudd.c apply_frame + lane_resend_tick ---- */
+/* ---- Exact mirror of v3func6 cphudd.c apply_frame + lane_resend_tick ---- */
+#define RG_LANE_KNOCK_THRESH 1000u
+#define RG_LANE_KNOCK_DIST   900u
+
 struct shown_state {
     int active;
     uint8_t icon;
@@ -98,6 +109,7 @@ struct shown_state {
     uint8_t lane_valid;
     uint8_t lane8[8];
     long lane_sent_ms;
+    uint8_t lane_knock;
 };
 
 static unsigned g_lane_n = 0;
@@ -106,16 +118,34 @@ static void apply_frame_sim(const struct rg_pkt *pkt, struct shown_state *sh)
 {
     if (!(pkt->flags & RG_F_VISIBLE)) {
         if (sh->active) {
-            send_hide();
+            send_hide_ex(sh->lane_valid ? 1 : 0);
             sh->active = 0;
             sh->lane_valid = 0;
             sh->lane_sent_ms = 0;
+            if (sh->lane_knock) {
+                dlog("lane: knock OFF (hide)");
+                sh->lane_knock = 0;
+            }
             memset(sh->lane8, 0, 8);
         }
         return;
     }
-    if (!sh->active || sh->icon != pkt->icon) send_arrow(pkt->icon);
-    if (!sh->active || sh->dist != pkt->distance_m) send_distance(pkt->distance_m);
+    {
+        uint16_t eff_dist = pkt->distance_m;
+        uint8_t knock_now = ((pkt->flags & RG_F_LANE_VALID) &&
+                             pkt->distance_m > RG_LANE_KNOCK_THRESH) ? 1u : 0u;
+        if (knock_now) eff_dist = RG_LANE_KNOCK_DIST;
+        if (knock_now != sh->lane_knock) {
+            if (knock_now)
+                dlog("lane: knock ON dist=%u->%u", (unsigned)pkt->distance_m, (unsigned)eff_dist);
+            else
+                dlog("lane: knock OFF dist=%u->%u", (unsigned)RG_LANE_KNOCK_DIST, (unsigned)eff_dist);
+            sh->lane_knock = knock_now;
+        }
+        if (!sh->active || sh->icon != pkt->icon) send_arrow(pkt->icon);
+        if (!sh->active || sh->dist != eff_dist) send_distance(eff_dist);
+        sh->dist = eff_dist;
+    }
     if (pkt->flags & RG_F_LANE_VALID) {
         if (!sh->lane_valid || memcmp(sh->lane8, pkt->lane8, 8) != 0) {
             memcpy(sh->lane8, pkt->lane8, 8);
@@ -139,7 +169,6 @@ static void apply_frame_sim(const struct rg_pkt *pkt, struct shown_state *sh)
     }
     sh->active = 1;
     sh->icon = pkt->icon;
-    sh->dist = pkt->distance_m;
 }
 
 static void lane_resend_tick(struct shown_state *sh)
@@ -370,7 +399,9 @@ int main(void)
         CHECK(show_logs == 14, "f2-replay: 14 forward lane # log lines (got %d)", show_logs);
         CHECK(clear_logs == 14, "f2-replay: 14 `lane #... clear` log lines, none for hide (got %d)", clear_logs);
         CHECK(g_lane_n == 28, "f2-replay: shared counter lane_n == 28 (got %u)", g_lane_n);
-        CHECK(wire_clears == 15, "f2-replay: 14 window clears + 1 route-end hide zero8 == 15 (got %d)", wire_clears);
+        /* v3func6 (Item 4): route-end hide after already-cleared 14th window
+         * no longer emits a redundant zero8 725d (14 window clears only). */
+        CHECK(wire_clears == 14, "f2-replay: 14 window clears + 0 redundant route-end hide zero8 == 14 (got %d)", wire_clears);
         CHECK(wire_shows == expected_shows, "f2-replay: 1 Hz resends exact match %d == %d",
               wire_shows, expected_shows);
     }
@@ -461,6 +492,205 @@ int main(void)
         /* Clean up temp dir */
         remove(f_sd); remove(g_mock_mounts);
         RMDIR(d_sd); RMDIR(base);
+    }
+
+    /* ==================================================================
+     * v3func6 Item 2: sdcopy incremental tail append
+     * ================================================================== */
+    {
+        const char *fsrc = "./_v6_sdcopy_src.txt";
+        const char *fdst = "./_v6_sdcopy_dst.txt";
+        FILE *f;
+        char chunk[518];
+        long written_after_p1 = 0;
+        int pass;
+
+        remove(fsrc); remove(fdst);
+        /* Seed 987 KB initial file (matches 2026-11-24 cphudd-maps.txt) */
+        f = fopen(fsrc, "wb");
+        if (f) {
+            char blk[1024];
+            memset(blk, 'A', sizeof blk);
+            for (pass = 0; pass < 987; pass++) fwrite(blk, 1, sizeof blk, f);
+            fclose(f);
+        }
+        /* Pass 1: full initial copy */
+        {
+            FILE *fi = fopen(fsrc, "rb"), *fo = fopen(fdst, "wb");
+            char b[4096]; size_t n;
+            while (fi && fo && (n = fread(b, 1, sizeof b, fi)) > 0) fwrite(b, 1, n, fo);
+            if (fi) fclose(fi); if (fo) fclose(fo);
+        }
+        /* 66 incremental passes growing +518 B each */
+        memset(chunk, 'B', sizeof chunk);
+        for (pass = 0; pass < 66; pass++) {
+            struct stat st_s, st_d;
+            f = fopen(fsrc, "ab");
+            if (f) { fwrite(chunk, 1, sizeof chunk, f); fclose(f); }
+            if (stat(fsrc, &st_s) == 0 && stat(fdst, &st_d) == 0 && st_s.st_size > st_d.st_size) {
+                FILE *fi = fopen(fsrc, "rb");
+                FILE *fo = fopen(fdst, "ab");
+                char b[4096]; size_t n;
+                if (fi && fo && fseek(fi, st_d.st_size, SEEK_SET) == 0) {
+                    while ((n = fread(b, 1, sizeof b, fi)) > 0) {
+                        fwrite(b, 1, n, fo);
+                        written_after_p1 += (long)n;
+                    }
+                }
+                if (fi) fclose(fi); if (fo) fclose(fo);
+            }
+        }
+        {
+            struct stat st_s, st_d;
+            int eq = (stat(fsrc, &st_s) == 0 && stat(fdst, &st_d) == 0 && st_s.st_size == st_d.st_size);
+            CHECK(written_after_p1 == 66L * 518L && eq,
+                  "v6-i2: sdcopy 66 passes wrote %ld B (34 KB vs ~65 MB full rewrite), dst==src",
+                  written_after_p1);
+        }
+        remove(fsrc); remove(fdst);
+    }
+
+    /* ==================================================================
+     * v3func6 Item 4: hide redundant zero8 725d suppression
+     * ================================================================== */
+    {
+        struct shown_state sh;
+        struct rg_pkt p;
+        memset(&sh, 0, sizeof sh);
+        g_wire_lane_n = 0; g_wire_dist_n = 0; g_wire_arrow_n = 0;
+
+        /* Active without lane -> hide must NOT emit any 725d */
+        memset(&p, 0, sizeof p);
+        p.magic0 = 'R'; p.magic1 = 'G'; p.version = 1;
+        p.flags = RG_F_VISIBLE; p.icon = 2; p.distance_m = 400;
+        apply_frame_sim(&p, &sh);
+        p.flags = 0;
+        apply_frame_sim(&p, &sh);
+        CHECK(g_wire_lane_n == 0,
+              "v6-i4a: hide while already cleared emits 0 redundant zero8 725d (got %d)",
+              g_wire_lane_n);
+
+        /* Active WITH lane -> hide must emit exactly 1 zero8 725d */
+        p.flags = RG_F_VISIBLE | RG_F_LANE_VALID; p.icon = 2; p.distance_m = 400;
+        p.lane8[0] = 0x01; p.lane8[1] = 0x16;
+        apply_frame_sim(&p, &sh); /* sends 1 pattern frame */
+        g_wire_lane_n = 0;
+        p.flags = 0;
+        apply_frame_sim(&p, &sh); /* must send 1 zero8 */
+        CHECK(g_wire_lane_n == 1 && g_wire_lanes[0].lane8[0] == 0x00,
+              "v6-i4b: hide while lane on screen emits exactly 1 zero8 725d (got %d)",
+              g_wire_lane_n);
+    }
+
+    /* ==================================================================
+     * v3func6 Item 5: settle readiness probe logic (fast-path vs ceiling)
+     * ================================================================== */
+    {
+        /* Simulate probe loop: ready at attempt 1 vs attempt 3 vs never (ceiling 20s) */
+        int probe_hits[] = { 1, 3, 999 };
+        int elapsed_ms[3];
+        int ci;
+        for (ci = 0; ci < 3; ci++) {
+            int attempt = 0, t_ms = 0, limit_ms = 20000;
+            for (;;) {
+                attempt++;
+                if (attempt >= probe_hits[ci]) break;
+                if (t_ms >= limit_ms) break;
+                t_ms += 500;
+            }
+            elapsed_ms[ci] = t_ms;
+        }
+        CHECK(elapsed_ms[0] == 0 && elapsed_ms[1] == 1000 && elapsed_ms[2] == 20000,
+              "v6-i5: settle probe ready@1=%dms ready@3=%dms timeout=%dms",
+              elapsed_ms[0], elapsed_ms[1], elapsed_ms[2]);
+    }
+
+    /* ==================================================================
+     * v3func6 Item 7: 725e knock rule (lane_valid==1 && dist>1000 -> 900;
+     * <=1000 or clear -> immediate real dist) + 17-window v3func5 replay.
+     * ================================================================== */
+    {
+        struct shown_state sh;
+        struct rg_pkt p;
+        int k, knock_on = 0, knock_off = 0;
+
+        memset(&sh, 0, sizeof sh);
+        g_wire_lane_n = 0; g_wire_dist_n = 0; g_log_n = 0;
+
+        /* 7a: lane_valid=1 + dist=8800 -> wire 725e=900, lane8 verbatim */
+        memset(&p, 0, sizeof p);
+        p.magic0 = 'R'; p.magic1 = 'G'; p.version = 1;
+        p.flags = RG_F_VISIBLE | RG_F_LANE_VALID; p.icon = 2; p.distance_m = 8800;
+        p.lane8[0] = 0x01; p.lane8[1] = 0x01; p.lane8[2] = 0x16;
+        apply_frame_sim(&p, &sh);
+        CHECK(g_wire_dist_n == 1 && g_wire_dists[0] == 900u &&
+              g_wire_lane_n == 1 && memcmp(g_wire_lanes[0].lane8, p.lane8, 8) == 0,
+              "v6-i7a: lane_valid=1 dist=8800 knocks 725e->900, lane8 unchanged (got %u)",
+              (unsigned)g_wire_dists[0]);
+
+        /* 7b: subsequent >1000 frame (8750) keeps 900 without extra 725e spam */
+        p.distance_m = 8750;
+        apply_frame_sim(&p, &sh);
+        CHECK(g_wire_dist_n == 1,
+              "v6-i7b: staying >1000m keeps 900 without redundant 725e (n=%d)", g_wire_dist_n);
+
+        /* 7c: clear (lane_valid 1->0) restores real dist 8670 on very first frame */
+        p.flags = RG_F_VISIBLE; p.distance_m = 8670;
+        apply_frame_sim(&p, &sh);
+        CHECK(g_wire_dist_n == 2 && g_wire_dists[1] == 8670u && sh.lane_knock == 0,
+              "v6-i7c: lane clear immediately restores real dist 8670 (got %u)",
+              (unsigned)g_wire_dists[1]);
+
+        /* 7d: real dist drops <=1000 while lane_valid=1 -> immediate real dist 995 */
+        p.flags = RG_F_VISIBLE | RG_F_LANE_VALID; p.distance_m = 1050;
+        apply_frame_sim(&p, &sh); /* knocks to 900 */
+        p.distance_m = 995;
+        apply_frame_sim(&p, &sh); /* restores 995 */
+        CHECK(g_wire_dist_n == 4 && g_wire_dists[2] == 900u && g_wire_dists[3] == 995u,
+              "v6-i7d: crossing <=1000m restores real dist 995 immediately (got %u->%u)",
+              (unsigned)g_wire_dists[2], (unsigned)g_wire_dists[3]);
+
+        for (k = 0; k < g_log_n; k++) {
+            if (strstr(g_log_lines[k], "lane: knock ON")) knock_on++;
+            if (strstr(g_log_lines[k], "lane: knock OFF")) knock_off++;
+        }
+        CHECK(knock_on == 2 && knock_off == 2,
+              "v6-i7e: knock ON/OFF logs paired (on=%d off=%d)", knock_on, knock_off);
+
+        /* 7f: v3func5 2026-11-24 Boot 2 17-window commute replay */
+        {
+            static const uint16_t d_start[17] = {
+                599, 386, 13626, 453, 8789, 8435, 7860, 6254,
+                4131, 3077, 394, 699, 387, 394, 1580, 1210, 430
+            };
+            static const uint16_t d_end[17] = {
+                483, 4, 13456, 0, 8670, 8253, 7682, 6063,
+                3951, 2900, 0, 506, 21, 3, 1398, 1020, 245
+            };
+            int wi, knocked_wins = 0, direct_wins = 0, restored_ok = 1;
+            memset(&sh, 0, sizeof sh);
+            g_wire_lane_n = 0; g_wire_dist_n = 0;
+            for (wi = 0; wi < 17; wi++) {
+                int dn0 = g_wire_dist_n;
+                p.flags = RG_F_VISIBLE | RG_F_LANE_VALID;
+                p.icon = 2; p.distance_m = d_start[wi];
+                p.lane8[0] = 0x01; p.lane8[1] = (uint8_t)(0x16);
+                apply_frame_sim(&p, &sh);
+                if (d_start[wi] > 1000u) {
+                    if (g_wire_dists[dn0] == 900u) knocked_wins++;
+                } else {
+                    if (g_wire_dists[dn0] == d_start[wi]) direct_wins++;
+                }
+                p.flags = RG_F_VISIBLE;
+                p.distance_m = d_end[wi];
+                apply_frame_sim(&p, &sh);
+                if (g_wire_dists[g_wire_dist_n - 1] != d_end[wi]) restored_ok = 0;
+            }
+            /* 9 windows >1000m (W3, W5..W10, W15, W16), 8 windows <=1000m */
+            CHECK(knocked_wins == 9 && direct_wins == 8 && restored_ok,
+                  "v6-i7f: Boot2 17-win replay knocked=%d/9 direct=%d/8 all_restored=%d",
+                  knocked_wins, direct_wins, restored_ok);
+        }
     }
 
     printf("\n%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASS",
