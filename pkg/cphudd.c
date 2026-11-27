@@ -138,10 +138,6 @@
 /* stick path (readable by pulling the stick) or /tmp. Used to bisect */
 /* startup failures on a head unit with no shell.                     */
 /* ------------------------------------------------------------------ */
-/* v3diag2k-fb: armed only after the phone has actually subscribed
- * (p3s >= 1). That keeps the fb dump from ever writing during a
- * flash boot, where no phone is attached. */
-static int g_fb_armed;
 
 #ifdef RG_HOST_TEST
 static void host_dlog_v(const char *fmt, va_list ap);
@@ -301,9 +297,9 @@ static void storm_guard(void)
  * here -- which is how we catch "the baseline was never actually back".
  * Everything before "+HOTREPLAY" is identical to the shipped func4
  * string so a diff of the two lines reads as a suffix, not a rewrite. */
-#define CPHUDD_BUILD "pkg-v1rev-fix3+ld+diag9+blobv2diag+logsplit+v3diag2kfb+usblog+sdcopy2+v3func3u+HOTREPLAY"
+#define CPHUDD_BUILD "pkg-v1rev-fix3+ld+diag9+blobv2diag+logsplit+usblog+sdcopy2+v3func3u+HOTREPLAY"
 #else
-#define CPHUDD_BUILD "pkg-v1rev-fix3+ld+diag9+blobv2diag+logsplit+v3diag2kfb+usblog+sdcopy2+v3func6a"
+#define CPHUDD_BUILD "pkg-v1rev-fix3+ld+diag9+blobv2diag+logsplit+usblog+sdcopy2+v3func6c"
 #endif
 #endif
 #define CPHUDD_HOT_DST  "/tmp/cphudd.hot"
@@ -1511,7 +1507,6 @@ static void log_diag(const struct rg_diag *d)
      * blob, so printing them would only produce zeros -- the exact
      * failure mode this project has been bitten by four times. */
     if (d->stage == 3) {
-        g_fb_armed = 1;                  /* identification is done */
         dlog("rgdiag: S3 seq=%u fill_t1=%u cbkw n=%u i=%u v=0x%08x",
              d->seq, d->fill_t1_cnt, d->cbkw_n, d->cbkw_i, d->cbkw_v);
         dlog("rgdiag: MAP %02x %02x %02x %02x %02x %02x %02x %02x "
@@ -3267,9 +3262,10 @@ static int sdcopy_try_mount(const char *dev)
     return 0;
 }
 
-/* Copy every cphudd* file from srcdir into outdir. Returns count, -1 if
- * srcdir cannot be opened. v3func6 (Item 2): accumulate delta bytes and
- * suppress routine per-file log spam after pass 1. */
+/* Copy every cphudd* file and rgframes.bin from srcdir into outdir. Returns
+ * count, -1 if srcdir cannot be opened. v3func6 (Item 2): accumulate delta
+ * bytes and suppress routine per-file log spam after pass 1.
+ * v3func6c (Item 2): also sync rgframes.bin incrementally. */
 static int sdcopy_from_dir(const char *srcdir, const char *outdir, long *total_out)
 {
     char src[720], dst[760];
@@ -3281,7 +3277,8 @@ static int sdcopy_from_dir(const char *srcdir, const char *outdir, long *total_o
     d = opendir(srcdir);
     if (!d) return -1;
     while ((e = readdir(d)) != NULL) {
-        if (strncmp(e->d_name, "cphudd", 6) != 0) continue;
+        if (strncmp(e->d_name, "cphudd", 6) != 0 &&
+            strcmp(e->d_name, "rgframes.bin") != 0) continue;
         snprintf(src, sizeof src, "%s/%s", srcdir, e->d_name);
         snprintf(dst, sizeof dst, "%s/%s", outdir, e->d_name);
         bytes = 0;
@@ -3347,209 +3344,6 @@ static void sdcopy_pass(void)
     }
 }
 
-/* ==================================================================
- * v3diag2k-fb (2026-11-12 22:05): /dev/fb0 frame dump -- Plan C probe.
- *
- * Why this exists
- *   Two protocols are dead on this platform:
- *     - iAP2 RouteGuidance (0x52xx): the whole stack has zero RG code and
- *       iOS sends nothing across two apps / 20+ minutes;
- *     - CarPlay "turnByTurn": it is only a MODE FLAG inside Apple's
- *       AirPlay receiver (MakeModeStateFromDictionary), and the notify
- *       callback (g_turnbyturn_cb) is called with r0=0 and never
- *       registered by anyone.
- *   The remaining cheap question is whether the CarPlay PICTURE is
- *   composited INTO /dev/fb0. The car ships bin/pr-scrn, which does
- *   exactly that (open fb0 -> read -> BMP), so the capability is proven;
- *   what is unproven is whether the H.264 decoder writes to the
- *   framebuffer or to a separate DSS video plane.
- *
- * Trigger
- *   A marker file <mount>/fb.dump. While it exists we dump one frame
- *   every 20 s, cycling through fb01.bmp .. fb16.bmp (so the NEWEST
- *   frames are always on the stick), up to 60 dumps (20 min).
- *   The child does the I/O so the 100 ms main loop is never blocked --
- *   that is the logsplit lesson from v3diag2i-hf1.
- * ================================================================== */
-#define FB_RING     16
-#define FB_GAP      20
-#define FB_MAXDUMPS 60
-
-static int    g_fb_n;
-static time_t g_fb_last;
-
-/* The fb_*_screeninfo layouts are ABI-stable, but the cross sysroot has
- * no linux/fb.h, so read them as raw bytes and pull fields by offset. */
-static int fb_geometry(int fd, unsigned *w, unsigned *h, unsigned *bpp,
-                       unsigned *stride, unsigned ro[3], unsigned rl[3])
-{
-    unsigned char v[160], f[160];
-    int i;
-
-    memset(v, 0, sizeof v);
-    memset(f, 0, sizeof f);
-    if (ioctl(fd, 0x4600u, v) < 0) return 0;   /* FBIOGET_VSCREENINFO */
-    if (ioctl(fd, 0x4602u, f) < 0) return 0;   /* FBIOGET_FSCREENINFO */
-    *w      = *(const uint32_t *)(v + 0);
-    *h      = *(const uint32_t *)(v + 4);
-    *bpp    = *(const uint32_t *)(v + 24);
-    *stride = *(const uint32_t *)(f + 44);
-    for (i = 0; i < 3; i++) {
-        ro[i] = *(const uint32_t *)(v + 32 + 12 * i);
-        rl[i] = *(const uint32_t *)(v + 36 + 12 * i);
-    }
-    return (*w && *h && *bpp) ? 1 : 0;
-}
-
-/* 24-bit BMP, bottom-up. Channel positions come from the driver, so the
- * same code handles RGB565, BGR888 and XRGB8888 without guessing. */
-static int fb_write_bmp(const char *path, const unsigned char *fb,
-                        unsigned w, unsigned h, unsigned bpp, unsigned stride,
-                        const unsigned ro[3], const unsigned rl[3])
-{
-    unsigned row = (w * 3u + 3u) & ~3u;
-    uint32_t data = row * h;
-    unsigned char hdr[54];
-    unsigned char *line;
-    unsigned x, y;
-    FILE *fp;
-    int ok = 1;
-
-    fp = fopen(path, "wb");
-    if (!fp) return 0;
-    memset(hdr, 0, sizeof hdr);
-    hdr[0] = 'B'; hdr[1] = 'M';
-    *(uint32_t *)(hdr + 2)  = 54u + data;
-    *(uint32_t *)(hdr + 10) = 54u;
-    *(uint32_t *)(hdr + 14) = 40u;
-    *(int32_t  *)(hdr + 18) = (int32_t)w;
-    *(int32_t  *)(hdr + 22) = (int32_t)h;
-    *(uint16_t *)(hdr + 26) = 1u;
-    *(uint16_t *)(hdr + 28) = 24u;
-    *(uint32_t *)(hdr + 34) = data;
-    *(int32_t  *)(hdr + 38) = 2835;
-    *(int32_t  *)(hdr + 42) = 2835;
-    if (fwrite(hdr, 1, 54, fp) != 54) { fclose(fp); return 0; }
-
-    line = (unsigned char *)malloc(row);
-    if (!line) { fclose(fp); return 0; }
-    for (y = 0; y < h && ok; y++) {
-        const unsigned char *src = fb + (size_t)(h - 1u - y) * stride;
-        memset(line, 0, row);
-        for (x = 0; x < w; x++) {
-            uint32_t px;
-            unsigned r, g, b;
-            if (bpp == 16u) {
-                px = ((const uint16_t *)src)[x];
-            } else if (bpp == 24u) {
-                const unsigned char *q = src + (size_t)x * 3u;
-                px = (uint32_t)q[0] | ((uint32_t)q[1] << 8) | ((uint32_t)q[2] << 16);
-            } else if (bpp == 32u) {
-                px = ((const uint32_t *)src)[x];
-            } else {
-                ok = 0;
-                break;
-            }
-            if (rl[0] && rl[1] && rl[2] && rl[0] <= 8u && rl[1] <= 8u && rl[2] <= 8u) {
-                r = (px >> ro[0]) & ((1u << rl[0]) - 1u);
-                g = (px >> ro[1]) & ((1u << rl[1]) - 1u);
-                b = (px >> ro[2]) & ((1u << rl[2]) - 1u);
-                if (rl[0] < 8u) r = (r * 255u) / ((1u << rl[0]) - 1u);
-                if (rl[1] < 8u) g = (g * 255u) / ((1u << rl[1]) - 1u);
-                if (rl[2] < 8u) b = (b * 255u) / ((1u << rl[2]) - 1u);
-            } else {
-                b = px & 0xffu;
-                g = (px >> 8) & 0xffu;
-                r = (px >> 16) & 0xffu;
-            }
-            line[x * 3u + 0] = (unsigned char)b;
-            line[x * 3u + 1] = (unsigned char)g;
-            line[x * 3u + 2] = (unsigned char)r;
-        }
-        if (ok && fwrite(line, 1, row, fp) != row) ok = 0;
-    }
-    free(line);
-    fclose(fp);
-    return ok;
-}
-
-static void fb_dump_once(const char *dir)
-{
-    char path[640], info[640];
-    unsigned w = 0, h = 0, bpp = 0, stride = 0;
-    unsigned ro[3] = { 0, 0, 0 }, rl[3] = { 0, 0, 0 };
-    size_t len;
-    void *m;
-    int fd, idx, ok;
-
-    fd = open("/dev/fb0", O_RDONLY);
-    if (fd < 0) { dlog("fb: open /dev/fb0 failed errno=%d", errno); return; }
-    if (!fb_geometry(fd, &w, &h, &bpp, &stride, ro, rl)) {
-        dlog("fb: ioctl failed errno=%d", errno);
-        close(fd);
-        return;
-    }
-    if (!stride) stride = (w * bpp + 7u) / 8u;
-    len = (size_t)stride * h;
-    m = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
-    if (m == MAP_FAILED) {
-        dlog("fb: mmap %zu failed errno=%d", len, errno);
-        close(fd);
-        return;
-    }
-    idx = ((g_fb_n - 1) % FB_RING) + 1;
-    snprintf(path, sizeof path, "%s/fb%02d.bmp", dir, idx);
-    ok = fb_write_bmp(path, (const unsigned char *)m, w, h, bpp, stride, ro, rl);
-    munmap(m, len);
-    close(fd);
-
-    dlog("fb: dump #%d %ux%u bpp=%u stride=%u ro=%u/%u/%u rl=%u/%u/%u -> fb%02d.bmp %s",
-         g_fb_n, w, h, bpp, stride, ro[0], ro[1], ro[2], rl[0], rl[1], rl[2],
-         idx, ok ? "ok" : "FAIL");
-
-    if (g_fb_n == 1) {
-        snprintf(info, sizeof info, "%s/fb-info.txt", dir);
-        {
-            FILE *fp = fopen(info, "wb");
-            if (fp) {
-                fprintf(fp,
-                        "dev=/dev/fb0\nwidth=%u\nheight=%u\nbpp=%u\nstride=%u\n"
-                        "red_offset=%u red_len=%u\ngreen_offset=%u green_len=%u\n"
-                        "blue_offset=%u blue_len=%u\nbytes=%lu\n",
-                        w, h, bpp, stride,
-                        ro[0], rl[0], ro[1], rl[1], ro[2], rl[2],
-                        (unsigned long)len);
-                fclose(fp);
-            }
-        }
-    }
-}
-
-/* Called from logsplit_tick (3 s cadence); self-throttles to FB_GAP. */
-static void fb_tick(void)
-{
-    char mk[700];
-    time_t now = time(NULL);
-    FILE *t;
-
-    if (!g_ls_dir[0]) return;
-    if (!g_fb_armed) return;              /* no phone has subscribed yet */
-    if (g_fb_n >= FB_MAXDUMPS) return;
-    if (g_fb_last && now - g_fb_last < FB_GAP) return;
-
-    snprintf(mk, sizeof mk, "%s/fb.dump", g_ls_dir);
-    t = fopen(mk, "rb");
-    if (!t) return;
-    fclose(t);
-
-    g_fb_last = now;
-    g_fb_n++;
-    if (fork() == 0) {
-        fb_dump_once(g_ls_dir);
-        _exit(0);
-    }
-}
-
 static void logsplit_tick(void)
 {
     time_t now = time(NULL);
@@ -3578,9 +3372,6 @@ static void logsplit_tick(void)
                  g_ls_dir);
         }
     }
-
-    /* v3diag2k-fb: Plan C existence probe (see fb_tick's header). */
-    fb_tick();
 
     snprintf(path, sizeof path, "%s/cphudd-%d.log", g_ls_dir, g_ls_round);
     dst = fopen(path, "ab+");

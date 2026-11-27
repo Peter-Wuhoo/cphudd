@@ -140,8 +140,9 @@ static void reset_rec_state(void)
 int main(void)
 {
     /* Verify compiled production build tag */
-    CHECK(strstr(CPHUDD_BUILD, "+v3func6a") != NULL,
-          "v6a-i2: compiled real cphudd.c build tag=%s", CPHUDD_BUILD);
+    CHECK(strstr(CPHUDD_BUILD, "+v3func6c") != NULL &&
+          strstr(CPHUDD_BUILD, "v3diag2kfb") == NULL,
+          "v6c-i3: compiled real cphudd.c build tag=%s (no v3diag2kfb)", CPHUDD_BUILD);
 
     /* ==== PART 1: Feature 2 replay of all 14 fix1 windows (real apply_frame + lane_resend_tick) ==== */
     {
@@ -446,6 +447,57 @@ int main(void)
                   "v6-i7f: Boot2 17-win replay knocked=%d/9 direct=%d/8 all_restored=%d",
                   knocked_wins, direct_wins, restored_ok);
         }
+    }
+
+    /* ==== PART 7: v3func6c Item 2 sdcopy_from_dir allows rgframes.bin only (+ cphudd*) ==== */
+    {
+        const char *sd_dir = "./_v6c_sd_src";
+        const char *us_dir = "./_v6c_sd_dst";
+        char s_log[128], s_rg[128], s_oth[128];
+        char d_log[128], d_rg[128], d_oth[128];
+        FILE *f;
+        long tot = 0;
+        int n1, n2;
+        struct stat st;
+
+        snprintf(s_log, sizeof s_log, "%s/cphudd.log", sd_dir);
+        snprintf(s_rg,  sizeof s_rg,  "%s/rgframes.bin", sd_dir);
+        snprintf(s_oth, sizeof s_oth, "%s/other.bin", sd_dir);
+        snprintf(d_log, sizeof d_log, "%s/cphudd.log", us_dir);
+        snprintf(d_rg,  sizeof d_rg,  "%s/rgframes.bin", us_dir);
+        snprintf(d_oth, sizeof d_oth, "%s/other.bin", us_dir);
+
+        remove(s_log); remove(s_rg); remove(s_oth);
+        remove(d_log); remove(d_rg); remove(d_oth);
+        rmdir(sd_dir); rmdir(us_dir);
+        mkdir(sd_dir, 0755); mkdir(us_dir, 0755);
+
+        f = fopen(s_log, "wb"); if (f) { fwrite("LOG1\n", 1, 5, f); fclose(f); }
+        f = fopen(s_rg,  "wb"); if (f) { uint8_t z[38]; memset(z, 0x5A, 38); fwrite(z, 1, 38, f); fclose(f); }
+        f = fopen(s_oth, "wb"); if (f) { fwrite("SKIPME", 1, 6, f); fclose(f); }
+
+        g_sdcopy_runs = 0;
+        n1 = sdcopy_from_dir(sd_dir, us_dir, &tot);
+        CHECK(n1 == 2 && tot == 43L &&
+              stat(d_log, &st) == 0 && st.st_size == 5 &&
+              stat(d_rg,  &st) == 0 && st.st_size == 38 &&
+              stat(d_oth, &st) != 0,
+              "v6c-i2a: sdcopy_from_dir copies cphudd.log + rgframes.bin (n=%d tot=%ld), skips other.bin",
+              n1, tot);
+
+        /* Append 1 frame (38 B) to rgframes.bin -> incremental pass copies only +38 B */
+        f = fopen(s_rg, "ab"); if (f) { uint8_t z[38]; memset(z, 0xA5, 38); fwrite(z, 1, 38, f); fclose(f); }
+        g_sdcopy_runs = 1;
+        tot = 0;
+        n2 = sdcopy_from_dir(sd_dir, us_dir, &tot);
+        CHECK(n2 == 1 && tot == 38L &&
+              stat(d_rg, &st) == 0 && st.st_size == 76,
+              "v6c-i2b: sdcopy_from_dir incremental rgframes.bin append (n=%d +bytes=%ld dst=%ld)",
+              n2, tot, (long)st.st_size);
+
+        remove(s_log); remove(s_rg); remove(s_oth);
+        remove(d_log); remove(d_rg); remove(d_oth);
+        rmdir(sd_dir); rmdir(us_dir);
     }
 
     printf("\n%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASS",

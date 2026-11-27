@@ -51,7 +51,7 @@ BASE_CANDIDATES = [
     os.path.expanduser('~/Downloads/v3func3u/svp.bin'),
 ]
 
-OUT_DEFAULT = os.path.join(BLD, 'svp_v3func6a.bin')
+OUT_DEFAULT = os.path.join(BLD, 'svp_v3func6c.bin')
 
 REPLACE = {
     './bin/cphudd':           os.path.join(BLD, 'cphudd.new'),

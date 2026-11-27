@@ -186,7 +186,13 @@ struct rg_lane_slot {
 
 /* v3func6 (Item 1): keyed maneuver ring (replaces flat mtype[32]/mknown[32]).
  * Baidu Maps allocates incrementing ManeuverIndex past 31 within ~18 min;
- * flat indexing dropped idx >= 32 and froze the HUD arrow on idx 31. */
+ * flat indexing dropped idx >= 32 and froze the HUD arrow on idx 31.
+ * v3func6c (Item 1): reuse spare bits of `valid` (entry stays 4 B):
+ *   bit 0 (RG_M_VALID) = slot occupied
+ *   bit 1 (RG_M_FORK)  = t=53 with 0x5202 desc containing "匝道" or "去往" */
+#define RG_M_VALID 0x01u
+#define RG_M_FORK  0x02u
+
 struct rg_maneuver_slot {
     uint16_t key;
     uint8_t  type;
@@ -699,7 +705,8 @@ static uint32_t rg_now_ms(void) { return 0; }
 static uint32_t rg_mono_ms(void) { return g_test_mono_ms; }
 #endif /* !RG_HOST_TEST */
 
-/* v3func6 (Item 1): keyed maneuver ring helpers. */
+/* v3func6 (Item 1): keyed maneuver ring helpers.
+ * v3func6c (Item 1): carry RG_M_FORK in valid bit 1 (cleared on rg_m_clear). */
 static void rg_m_clear(struct rg_state *s)
 {
     uint32_t i;
@@ -711,32 +718,60 @@ static void rg_m_clear(struct rg_state *s)
     s->m_wr = 0u;
 }
 
-static int rg_m_find(const struct rg_state *s, uint16_t key, uint8_t *type_out)
+static int rg_m_find_ex(const struct rg_state *s, uint16_t key,
+                        uint8_t *type_out, uint8_t *flags_out)
 {
     uint32_t i;
     for (i = 0; i < (uint32_t)RG_MAX_MANEUVER; i++) {
-        if (s->mring[i].valid && s->mring[i].key == key) {
+        if ((s->mring[i].valid & RG_M_VALID) && s->mring[i].key == key) {
             if (type_out) *type_out = s->mring[i].type;
+            if (flags_out) *flags_out = s->mring[i].valid;
             return 1;
         }
     }
     return 0;
 }
 
-static void rg_m_put(struct rg_state *s, uint16_t key, uint8_t type)
+static int rg_m_find(const struct rg_state *s, uint16_t key, uint8_t *type_out)
+{
+    return rg_m_find_ex(s, key, type_out, 0);
+}
+
+static void rg_m_put(struct rg_state *s, uint16_t key, uint8_t type, uint8_t flags)
 {
     uint32_t i, slot;
+    uint8_t v = (uint8_t)(RG_M_VALID | (flags & RG_M_FORK));
     for (i = 0; i < (uint32_t)RG_MAX_MANEUVER; i++) {
-        if (s->mring[i].valid && s->mring[i].key == key) {
+        if ((s->mring[i].valid & RG_M_VALID) && s->mring[i].key == key) {
             s->mring[i].type = type;
+            s->mring[i].valid = v;
             return;
         }
     }
     slot = s->m_wr % (uint32_t)RG_MAX_MANEUVER;
     s->mring[slot].key = key;
     s->mring[slot].type = type;
-    s->mring[slot].valid = 1u;
+    s->mring[slot].valid = v;
     s->m_wr = (slot + 1u) % (uint32_t)RG_MAX_MANEUVER;
+}
+
+/* v3func6c (Item 1): scan 0x5202 TLV 0x02 (desc) for UTF-8 "匝道"
+ * (E5 8C 9D E9 81 93) or "去往" (E5 8E BB E5 BE 80). Inline byte compares
+ * avoid .rodata literals that would trigger movw/movt under -fno-pic. */
+static int rg_desc_has_ramp_kw(const uint8_t *p, uint32_t len)
+{
+    uint32_t i;
+    if (!p || len < 6u) return 0;
+    for (i = 0; i + 6u <= len; i++) {
+        if (p[i] != 0xE5u) continue;
+        if (p[i + 1u] == 0x8Cu && p[i + 2u] == 0x9Du &&
+            p[i + 3u] == 0xE9u && p[i + 4u] == 0x81u && p[i + 5u] == 0x93u)
+            return 1;   /* "匝道" */
+        if (p[i + 1u] == 0x8Eu && p[i + 2u] == 0xBBu &&
+            p[i + 3u] == 0xE5u && p[i + 4u] == 0xBEu && p[i + 5u] == 0x80u)
+            return 1;   /* "去往" */
+    }
+    return 0;
 }
 
 /* v3func5 (Feature 5: lane flush defer): resolve an armed deferred cache
@@ -1309,10 +1344,11 @@ static void rg_emit_if_changed(struct rg_state *s, uint32_t base)
 {
     uint8_t icon = HUD_ICON_HIDE;
     uint8_t t = MT_NOT_SET;
+    uint8_t mflags = 0u;
     uint16_t dist = 0;
     if (s->visible) {
         if (s->cur_index >= 0)
-            rg_m_find(s, (uint16_t)s->cur_index, &t);
+            rg_m_find_ex(s, (uint16_t)s->cur_index, &t, &mflags);
         /* = rg_icon_for_type(t), evaluated on the base-relative map */
         icon = (t == MT_NOT_SET) ? HUD_ICON_STRAIGHT
                                  : (t < 54 ? rg_map_ptr(base)[t] : HUD_ICON_HIDE);
@@ -1320,6 +1356,10 @@ static void rg_emit_if_changed(struct rg_state *s, uint32_t base)
         if (t == 8u && s->t8_locked && s->t8_cur_valid &&
             s->t8_cur_index == s->cur_index)
             icon = s->t8_icon;
+        /* v3func6c (Item 1): t=53 with ramp/exit keyword ("匝道"/"去往") -> 0x07.
+         * Strictly gated on t == MT_CHANGE_HIGHWAY_RIGHT so other types are unaffected. */
+        if (t == MT_CHANGE_HIGHWAY_RIGHT && (mflags & RG_M_FORK))
+            icon = HUD_ICON_FORK_RIGHT;
         dist = (s->dist_next_m > 65535u) ? 65535u : (uint16_t)s->dist_next_m;
     }
     /* v3func4c (2026-11-17): lane_valid now comes from a CACHE LOOKUP keyed
@@ -2680,6 +2720,7 @@ static void rg_handle_5202(struct rg_state *s, uint32_t base,
     struct tlv t[12];
     uint32_t n = rg_tlv_scan(body, blen, t, 12);
     const struct tlv *fi = rg_find(t, n, 0x01);   /* ManeuverIndex */
+    const struct tlv *fd = rg_find(t, n, 0x02);   /* ManeuverDescription */
     const struct tlv *ft = rg_find(t, n, 0x03);   /* ManeuverType */
     /* v3func4d (2026-11-18): keep the last 0x5202 body so a stage-12 trigger
      * on a later 0x5201 can attach it verbatim. Truncated at 64 B -- the
@@ -2689,7 +2730,14 @@ static void rg_handle_5202(struct rg_state *s, uint32_t base,
     if (!s->visible) s->c_upd5202_hidden++;   /* v3func2: is the distance stream still alive while hidden? */
     if (fi && ft && fi->vlen >= 2 && ft->vlen >= 1) {
         uint16_t idx = be16(fi->val);
-        rg_m_put(s, idx, ft->val[0]);
+        uint8_t mt = ft->val[0];
+        uint8_t mflags = 0u;
+        /* v3func6c (Item 1): mark t=53 ramp/exit maneuvers at table-fill time
+         * from the full (untruncated) 0x5202 TLV 0x02 description. */
+        if (mt == MT_CHANGE_HIGHWAY_RIGHT && fd && fd->vlen >= 6u &&
+            rg_desc_has_ramp_kw(fd->val, fd->vlen))
+            mflags = RG_M_FORK;
+        rg_m_put(s, idx, mt, mflags);
     }
     rg_t8_maybe_lock(s, base);
     rg_emit_if_changed(s, base);

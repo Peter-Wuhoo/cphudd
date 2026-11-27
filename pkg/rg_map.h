@@ -229,8 +229,8 @@ static const uint8_t rg_maneuver_icon[54] __attribute__((used)) = {
     /* 49 SLIGHT_LEFT_TURN         */ HUD_ICON_LEFT_B,       /* 1 待标定 */
     /* 50 SLIGHT_RIGHT_TURN        */ HUD_ICON_RIGHT_A,      /* 3 已确认就是普通右转 */
     /* 51 CHANGE_HIGHWAY           */ HUD_ICON_STRAIGHT,
-    /* 52 CHANGE_HIGHWAY_LEFT      */ HUD_ICON_EXIT_LEFT,
-    /* 53 CHANGE_HIGHWAY_RIGHT     */ HUD_ICON_EXIT_RIGHT,
+    /* 52 CHANGE_HIGHWAY_LEFT      */ HUD_ICON_LEFT_B,     /* v3func6c Item 1: 21->04 (海滨大道并入) */
+    /* 53 CHANGE_HIGHWAY_RIGHT     */ HUD_ICON_RIGHT_A,    /* v3func6c Item 1: 20->05 默认; 含"匝道"/"去往"在 emit 分流到 07 */
 };
 
 static inline uint8_t rg_icon_for_type(uint8_t mtype)

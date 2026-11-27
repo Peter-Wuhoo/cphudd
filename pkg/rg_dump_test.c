@@ -684,7 +684,7 @@ int main(void)
         uint8_t m_pkt[11];
         uint8_t u_pkt[24];
         static const uint8_t types[5] = { 1u, 2u, 3u, 8u, 53u };
-        static const uint8_t want_ic[5] = { 2u, 3u, 1u, 7u, 20u };
+        static const uint8_t want_ic[5] = { 2u, 3u, 1u, 7u, 5u }; /* v3func6c: t=53 default 20->5 */
         int idx, ok_all = 1;
 
         memset(&S, 0, sizeof S);
@@ -712,12 +712,12 @@ int main(void)
               "v6-i1a: 40-maneuver route idx 0..39 all icons match, no freeze at 32 (cur=%d)",
               (int)S.cur_index);
 
-        /* 1b: Baidu 2026-11-23 replay: idx 28..31 t=53 (icon=20), then 32 t=1 (icon=2),
+        /* 1b: Baidu 2026-11-23 replay: idx 28..31 t=53 (v3func6c: icon=5), then 32 t=1 (icon=2),
          * 33 t=8 (icon=7), 34 t=2 (icon=3) */
         memset(&S, 0, sizeof S);
         {
             static const struct { uint16_t idx; uint8_t mt; uint8_t ic; } seq[] = {
-                {28, 53, 20}, {29, 53, 20}, {30, 53, 20}, {31, 53, 20},
+                {28, 53, 5},  {29, 53, 5},  {30, 53, 5},  {31, 53, 5},
                 {32, 1, 2},   {33, 8, 7},   {34, 2, 3}
             };
             unsigned k;
@@ -736,7 +736,7 @@ int main(void)
                 if (g_capture.icon != seq[k].ic) baidu_ok = 0;
             }
             CHECK(baidu_ok && g_capture.icon == 3u && S.cur_index == 34,
-                  "v6-i1b: Baidu 17:41 replay idx 28..34 transitions 20->2->7->3 (last icon=%u cur=%d)",
+                  "v6-i1b: Baidu 17:41 replay idx 28..34 transitions 5->2->7->3 (last icon=%u cur=%d)",
                   (unsigned)g_capture.icon, (int)S.cur_index);
         }
 
@@ -937,6 +937,216 @@ int main(void)
                   "v6a-i1h: lone-hollow [1] -> cached 16, suppressed (lane_valid=%u)",
                   (unsigned)(g_capture.flags & RG_F_LANE_VALID));
         }
+    }
+
+    /* ==================================================================
+     * v3func6c Item 1: glyph updates (52->04, 53->05 default, 53 with
+     * 0x5202 TLV 0x02 containing UTF-8 "匝道" or "去往" -> 07).
+     * ================================================================== */
+    {
+        /* Helper lambdas via local blocks: build 0x5202 (optional desc) + 0x5201 */
+        uint8_t m_buf[160], u_buf[32];
+        uint32_t mpos;
+        int k;
+
+        /* 1. Struct size invariant: struct rg_maneuver_slot must stay 4 B */
+        CHECK(sizeof(struct rg_maneuver_slot) == 4u,
+              "v6c-i1-sz: sizeof(struct rg_maneuver_slot) == 4 (got %u)",
+              (unsigned)sizeof(struct rg_maneuver_slot));
+
+        /* Helper macro to build 0x5202 with optional desc (TLV 0x02) + mtype (TLV 0x03) */
+        #define BUILD_5202(IDX, MTYPE, DESC_PTR, DESC_LEN) do { \
+            mpos = 0; \
+            /* TLV 0x01: ManeuverIndex (len=6) */ \
+            m_buf[mpos++] = 0x00; m_buf[mpos++] = 0x06; \
+            m_buf[mpos++] = 0x00; m_buf[mpos++] = 0x01; \
+            m_buf[mpos++] = (uint8_t)(((IDX) >> 8) & 0xFFu); \
+            m_buf[mpos++] = (uint8_t)((IDX) & 0xFFu); \
+            if ((DESC_PTR) != 0 && (DESC_LEN) > 0u) { \
+                uint16_t tl = (uint16_t)(4u + (DESC_LEN)); \
+                m_buf[mpos++] = (uint8_t)((tl >> 8) & 0xFFu); \
+                m_buf[mpos++] = (uint8_t)(tl & 0xFFu); \
+                m_buf[mpos++] = 0x00; m_buf[mpos++] = 0x02; \
+                memcpy(m_buf + mpos, (DESC_PTR), (DESC_LEN)); \
+                mpos += (DESC_LEN); \
+            } \
+            /* TLV 0x03: ManeuverType (len=5) */ \
+            m_buf[mpos++] = 0x00; m_buf[mpos++] = 0x05; \
+            m_buf[mpos++] = 0x00; m_buf[mpos++] = 0x03; \
+            m_buf[mpos++] = (uint8_t)(MTYPE); \
+        } while (0)
+
+        #define SEND_5201_IDX(IDX, DIST) do { \
+            u_buf[0] = 0x00; u_buf[1] = 0x05; u_buf[2] = 0x00; u_buf[3] = 0x01; u_buf[4] = 0x01; \
+            u_buf[5] = 0x00; u_buf[6] = 0x08; u_buf[7] = 0x00; u_buf[8] = 0x0A; \
+            u_buf[9]  = (uint8_t)(((uint32_t)(DIST) >> 24) & 0xFFu); \
+            u_buf[10] = (uint8_t)(((uint32_t)(DIST) >> 16) & 0xFFu); \
+            u_buf[11] = (uint8_t)(((uint32_t)(DIST) >> 8) & 0xFFu); \
+            u_buf[12] = (uint8_t)((uint32_t)(DIST) & 0xFFu); \
+            u_buf[13] = 0x00; u_buf[14] = 0x06; u_buf[15] = 0x00; u_buf[16] = 0x0D; \
+            u_buf[17] = (uint8_t)(((IDX) >> 8) & 0xFFu); \
+            u_buf[18] = (uint8_t)((IDX) & 0xFFu); \
+            rg_handle_5201(&S, 0, u_buf, 19u); \
+        } while (0)
+
+        /* UTF-8 payloads (exact bytes observed on car) */
+        static const uint8_t d_hb[]   = "进入 海滨大道";
+        static const uint8_t d_cjd[]  = "进入 长江道立交";
+        static const uint8_t d_zd[]   = "进入 匝道";
+        /* 62-byte value -> TLV len = 66 B (0x0042), exceeding c_d5202[64] clamp! */
+        static const uint8_t d_qw62[62] =
+            "去往 海旭道 中新天津生态城 国家海洋博物馆 ";
+
+        memset(&S, 0, sizeof S);
+        S.cur_index = -1;
+
+        /* 1a: t=52 -> 0x04 (HUD_ICON_LEFT_B) */
+        BUILD_5202(43, 52, d_hb, (uint32_t)sizeof d_hb);
+        rg_handle_5202(&S, 0, m_buf, mpos);
+        SEND_5201_IDX(43, 966);
+        CHECK(g_capture.icon == 0x04u,
+              "v6c-i1a: t=52 '进入 海滨大道' -> icon=0x04 (got %u)",
+              (unsigned)g_capture.icon);
+
+        /* 1b: t=53 + "进入 匝道" -> 0x07 (HUD_ICON_FORK_RIGHT) */
+        BUILD_5202(62, 53, d_zd, (uint32_t)sizeof d_zd);
+        rg_handle_5202(&S, 0, m_buf, mpos);
+        SEND_5201_IDX(62, 4900);
+        CHECK(g_capture.icon == 0x07u,
+              "v6c-i1b: t=53 '进入 匝道' -> icon=0x07 (got %u)",
+              (unsigned)g_capture.icon);
+
+        /* 1c: t=53 + "进入 长江道立交" -> 0x05 (HUD_ICON_RIGHT_A) */
+        BUILD_5202(35, 53, d_cjd, (uint32_t)sizeof d_cjd);
+        rg_handle_5202(&S, 0, m_buf, mpos);
+        SEND_5201_IDX(35, 1400);
+        CHECK(g_capture.icon == 0x05u,
+              "v6c-i1c: t=53 '进入 长江道立交' -> icon=0x05 (got %u)",
+              (unsigned)g_capture.icon);
+
+        /* 1d: t=53 with no TLV 0x02 desc -> 0x05 */
+        BUILD_5202(36, 53, (const uint8_t *)0, 0u);
+        rg_handle_5202(&S, 0, m_buf, mpos);
+        SEND_5201_IDX(36, 1200);
+        CHECK(g_capture.icon == 0x05u,
+              "v6c-i1d: t=53 no desc -> icon=0x05 (got %u)",
+              (unsigned)g_capture.icon);
+
+        /* 1e: t=53 + 66 B full TLV "去往 海旭道 中新天津生态城 国家海洋博物馆 " -> 0x07 */
+        BUILD_5202(67, 53, d_qw62, (uint32_t)sizeof d_qw62);
+        CHECK(mpos > 64u, "v6c-i1e-len: full 0x5202 body > 64 B (got %u B)", (unsigned)mpos);
+        rg_handle_5202(&S, 0, m_buf, mpos);
+        SEND_5201_IDX(67, 2900);
+        CHECK(g_capture.icon == 0x07u,
+              "v6c-i1e: t=53 66B TLV '去往 ...' -> icon=0x07 (got %u)",
+              (unsigned)g_capture.icon);
+
+        /* 1f: two-segment off-ramp continuity: idx 66 ("进入 匝道" 3100m) ->
+         * idx 67 (66B "去往 ..." 2900m -> 235m) stays 0x07 with zero jump to 0x05 */
+        BUILD_5202(66, 53, d_zd, (uint32_t)sizeof d_zd);
+        rg_handle_5202(&S, 0, m_buf, mpos);
+        SEND_5201_IDX(66, 3100);
+        {
+            uint8_t ic1 = g_capture.icon;
+            BUILD_5202(68, 53, d_qw62, (uint32_t)sizeof d_qw62);
+            rg_handle_5202(&S, 0, m_buf, mpos);
+            SEND_5201_IDX(68, 2900);
+            uint8_t ic2 = g_capture.icon;
+            SEND_5201_IDX(68, 235);
+            uint8_t ic3 = g_capture.icon;
+            CHECK(ic1 == 0x07u && ic2 == 0x07u && ic3 == 0x07u,
+                  "v6c-i1f: two-segment off-ramp 3100m->2900m->235m stays 0x07 (%u/%u/%u)",
+                  (unsigned)ic1, (unsigned)ic2, (unsigned)ic3);
+        }
+
+        /* 1g: t=3 + "进入 匝道" and t=3 + "去往 ..." must still emit 0x01 (unaffected) */
+        BUILD_5202(55, 3, d_zd, (uint32_t)sizeof d_zd);
+        rg_handle_5202(&S, 0, m_buf, mpos);
+        SEND_5201_IDX(55, 8700);
+        {
+            uint8_t ic_zd = g_capture.icon;
+            BUILD_5202(56, 3, d_qw62, (uint32_t)sizeof d_qw62);
+            rg_handle_5202(&S, 0, m_buf, mpos);
+            SEND_5201_IDX(56, 6300);
+            uint8_t ic_qw = g_capture.icon;
+            CHECK(ic_zd == 0x01u && ic_qw == 0x01u,
+                  "v6c-i1g: t=3 with '匝道'/'去往' unaffected -> icon=0x01 (%u/%u)",
+                  (unsigned)ic_zd, (unsigned)ic_qw);
+        }
+
+        /* 1h: 40-maneuver synthetic route (ring wrap regression with t=52/53 past 32) */
+        memset(&S, 0, sizeof S);
+        S.cur_index = -1;
+        {
+            int ok_ring = 1;
+            for (k = 0; k < 40; k++) {
+                uint8_t mt = (k == 35) ? 52u : (k == 37 || k == 38 || k == 39) ? 53u : ((k % 2) ? 1u : 2u);
+                const uint8_t *dp = (k == 37) ? d_cjd : (k == 38) ? d_zd : (k == 39) ? d_qw62 : (const uint8_t *)0;
+                uint32_t dl = (k == 37) ? (uint32_t)sizeof d_cjd
+                            : (k == 38) ? (uint32_t)sizeof d_zd
+                            : (k == 39) ? (uint32_t)sizeof d_qw62 : 0u;
+                uint8_t want = (k == 35) ? 0x04u : (k == 37) ? 0x05u
+                             : (k == 38 || k == 39) ? 0x07u : ((k % 2) ? 0x02u : 0x03u);
+                BUILD_5202(k, mt, dp, dl);
+                rg_handle_5202(&S, 0, m_buf, mpos);
+                SEND_5201_IDX(k, 500 - k);
+                if (g_capture.icon != want) ok_ring = 0;
+            }
+            CHECK(ok_ring,
+                  "v6c-i1h: 40-maneuver synthetic route ring regression (idx 0..39 incl 52/53)");
+        }
+
+        /* 1i: new route clears old fork flag (hard end 0x14==0 AND deferred 10s flush) */
+        {
+            static const uint8_t p_hard[] = {
+                0x00, 0x05, 0x00, 0x01, 0x01,
+                0x00, 0x05, 0x00, 0x14, 0x00
+            };
+            static const uint8_t p_st0[] = { 0x00, 0x05, 0x00, 0x01, 0x00 };
+            static const uint8_t p_st3[] = { 0x00, 0x05, 0x00, 0x01, 0x03 };
+            uint8_t ic_before, ic_after_hard, ic_after_defer;
+
+            memset(&S, 0, sizeof S);
+            S.cur_index = -1;
+            g_test_mono_ms = 1000u;
+            BUILD_5202(5, 53, d_zd, (uint32_t)sizeof d_zd);
+            rg_handle_5202(&S, 0, m_buf, mpos);
+            SEND_5201_IDX(5, 1500);
+            ic_before = g_capture.icon;
+
+            /* Hard end -> same idx 5 with t=53 and no ramp desc -> must be 0x05 */
+            rg_handle_5201(&S, 0, p_hard, (uint32_t)sizeof p_hard);
+            BUILD_5202(5, 53, d_cjd, (uint32_t)sizeof d_cjd);
+            rg_handle_5202(&S, 0, m_buf, mpos);
+            SEND_5201_IDX(5, 1400);
+            ic_after_hard = g_capture.icon;
+
+            /* Re-mark idx 5 with 66B "去往", then deferred 10s flush -> same idx 5 no desc -> 0x05 */
+            BUILD_5202(5, 53, d_qw62, (uint32_t)sizeof d_qw62);
+            rg_handle_5202(&S, 0, m_buf, mpos);
+            SEND_5201_IDX(5, 1300);
+            rg_handle_5201(&S, 0, p_st0, (uint32_t)sizeof p_st0);
+            g_test_mono_ms = 1600u;
+            rg_handle_5201(&S, 0, p_st3, (uint32_t)sizeof p_st3);
+            g_test_mono_ms = 12000u;
+            rg_on_tick(0);
+            BUILD_5202(5, 53, (const uint8_t *)0, 0u);
+            rg_handle_5202(&S, 0, m_buf, mpos);
+            SEND_5201_IDX(5, 1100);
+            ic_after_defer = g_capture.icon;
+
+            CHECK(ic_before == 0x07u && ic_after_hard == 0x05u && ic_after_defer == 0x05u,
+                  "v6c-i1i: new route clears fork flag (before=%u hard=%u defer=%u)",
+                  (unsigned)ic_before, (unsigned)ic_after_hard, (unsigned)ic_after_defer);
+        }
+
+        /* 1j: t=22/23 untouched (still 21/20) */
+        CHECK(rg_icon_for_type(22) == 21u && rg_icon_for_type(23) == 20u,
+              "v6c-i1j: t=22/23 untouched (22->%u 23->%u)",
+              (unsigned)rg_icon_for_type(22), (unsigned)rg_icon_for_type(23));
+
+        #undef BUILD_5202
+        #undef SEND_5201_IDX
     }
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASS",

@@ -351,8 +351,10 @@ def main():
         f'{sorted(set(table) - ALLOWED)})'
     # Pin the exact 54 bytes, not just the domain: a domain check would
     # still pass if one row regressed to another legal code.
+    # v3func6c Item 1: indices 52..53 updated 15 14 (21/20) -> 04 05 (4/5);
+    # indices 22..23 stay 15 14 (21/20).
     EXPECTED_MAP = bytes.fromhex(
-        '010203010d01010107010c010c04050101010d0d0203151461620d0c010101010101010101010101010101010101010b090405011514')
+        '010203010d01010107010c010c04050101010d0d0203151461620d0c010101010101010101010101010101010101010b090405010405')
     assert table == EXPECTED_MAP, (
         f'icon map mismatch at {mv:#x}\n  got  {table.hex()}\n  want {EXPECTED_MAP.hex()}')
     assert table[1] == 2 and table[2] == 3, 'LEFT/RIGHT not 2/3'
