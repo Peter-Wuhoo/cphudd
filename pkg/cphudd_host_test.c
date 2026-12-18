@@ -31,7 +31,7 @@ static long g_sim_ms = 1000000L;
 static long g_sim_up_s = 10L;
 static char g_mock_mounts[512];
 
-static char g_log_lines[512][256];
+static char g_log_lines[512][1024];
 static int  g_log_n = 0;
 
 static void host_dlog_v(const char *fmt, va_list ap)
@@ -140,9 +140,9 @@ static void reset_rec_state(void)
 int main(void)
 {
     /* Verify compiled production build tag */
-    CHECK(strstr(CPHUDD_BUILD, "+v3func6c") != NULL &&
+    CHECK(strstr(CPHUDD_BUILD, "+v3func6d") != NULL &&
           strstr(CPHUDD_BUILD, "v3diag2kfb") == NULL,
-          "v6c-i3: compiled real cphudd.c build tag=%s (no v3diag2kfb)", CPHUDD_BUILD);
+          "v6d-build: compiled real cphudd.c build tag=%s (no v3diag2kfb)", CPHUDD_BUILD);
 
     /* ==== PART 1: Feature 2 replay of all 14 fix1 windows (real apply_frame + lane_resend_tick) ==== */
     {
@@ -498,6 +498,162 @@ int main(void)
         remove(s_log); remove(s_rg); remove(s_oth);
         remove(d_log); remove(d_rg); remove(d_oth);
         rmdir(sd_dir); rmdir(us_dir);
+    }
+
+    /* ==== PART 8: v3func6d stage-19 JUNC formatter & multi-chunk reassembly (real log_diag) ==== */
+    {
+        /* Helper macro to pack a stage-19 chunk into struct rg_diag without stepping on [102..103] */
+        #define FEED_JUNC_STREAM(seqv, midx, blen, ntlv, mt, src, msg_id, pktv, errv, strm, slen) do { \
+            unsigned _tot = ((slen) == 0u) ? 1u : (((slen) + 125u) / 126u); \
+            unsigned _ci; \
+            for (_ci = 0u; _ci < _tot; _ci++) { \
+                struct rg_diag _dg; \
+                unsigned _off = _ci * 126u; \
+                unsigned _n = ((slen) > _off) ? ((slen) - _off) : 0u; \
+                unsigned _k; \
+                if (_n > 126u) _n = 126u; \
+                memset(&_dg, 0, sizeof _dg); \
+                _dg.magic = RG_DIAG_MAGIC; \
+                _dg.seq = (seqv) + _ci; \
+                _dg.c1 = ((uint32_t)(midx) << 16) | ((uint32_t)(blen) & 0xFFFFu); \
+                _dg.c2 = ((uint32_t)(ntlv) << 16) | ((uint32_t)(mt) << 8) | ((uint32_t)(src) & 0xFFu); \
+                _dg.c4 = ((uint32_t)(msg_id) << 16) | ((uint32_t)_tot << 8) | _ci; \
+                _dg.pkt = (pktv); \
+                _dg.ok = _n; \
+                _dg.err = (errv); \
+                for (_k = 0u; _k < _n && _k < 70u; _k++) ((uint8_t *)&_dg + 32u)[_k] = (strm)[_off + _k]; \
+                for (; _k < _n; _k++) ((uint8_t *)&_dg + 104u)[_k - 70u] = (strm)[_off + _k]; \
+                _dg.stage = 19u; \
+                _dg.flags = (_ci + 1u == _tot) ? 1u : 0u; \
+                log_diag(&_dg); \
+            } \
+        } while (0)
+
+        #define PUSH_INV(buf, p, id, tl) do { \
+            (buf)[(p)++] = (uint8_t)((id) & 0xFFu); (buf)[(p)++] = (uint8_t)(((id) >> 8) & 0xFFu); \
+            (buf)[(p)++] = (uint8_t)((tl) & 0xFFu); (buf)[(p)++] = (uint8_t)(((tl) >> 8) & 0xFFu); \
+        } while (0)
+
+        #define PUSH_VAL(buf, p, id, vptr, vl) do { \
+            (buf)[(p)++] = (uint8_t)(id); \
+            (buf)[(p)++] = (uint8_t)((vl) & 0xFFu); (buf)[(p)++] = (uint8_t)(((vl) >> 8) & 0xFFu); \
+            if ((vl) > 0u) { memcpy((buf) + (p), (vptr), (vl)); (p) += (vl); } \
+        } while (0)
+
+        /* 8a: Synthetic roundabout WITH 0x08/0x09/3x 0x0A/0x0B + Apple source */
+        {
+            uint8_t strm[256];
+            unsigned sp = 0u;
+            static const uint8_t v08[1] = { 0x00 };
+            static const uint8_t v09[1] = { 0x01 };
+            static const uint8_t va1[2] = { 0xFF, 0xA6 };
+            static const uint8_t va2[2] = { 0x00, 0x00 };
+            static const uint8_t va3[2] = { 0x00, 0x5A };
+            static const uint8_t v0b[2] = { 0x00, 0x00 };
+            PUSH_INV(strm, sp, 0x00, 6);
+            PUSH_INV(strm, sp, 0x01, 6);
+            PUSH_INV(strm, sp, 0x02, 14);
+            PUSH_INV(strm, sp, 0x03, 5);
+            PUSH_INV(strm, sp, 0x08, 5);
+            PUSH_INV(strm, sp, 0x09, 5);
+            PUSH_INV(strm, sp, 0x0A, 6);
+            PUSH_INV(strm, sp, 0x0A, 6);
+            PUSH_INV(strm, sp, 0x0A, 6);
+            PUSH_INV(strm, sp, 0x0B, 6);
+            PUSH_VAL(strm, sp, 0x08, v08, 1);
+            PUSH_VAL(strm, sp, 0x09, v09, 1);
+            PUSH_VAL(strm, sp, 0x0A, va1, 2);
+            PUSH_VAL(strm, sp, 0x0A, va2, 2);
+            PUSH_VAL(strm, sp, 0x0A, va3, 2);
+            PUSH_VAL(strm, sp, 0x0B, v0b, 2);
+
+            g_log_n = 0;
+            FEED_JUNC_STREAM(100u, 15u, 65u, 10u, 29u, 1u, 1u, 0u, 0x030Fu, strm, sp);
+            CHECK(g_log_n == 1 &&
+                  strstr(g_log_lines[0], "rgdiag: JUNC seq=100 idx=15 t=29 blen=65 ntlv=10 src=apple ") != NULL &&
+                  strstr(g_log_lines[0], "tlvs=00:6,01:6,02:14,03:5,08:5,09:5,0a:6,0a:6,0a:6,0b:6 ") != NULL &&
+                  strstr(g_log_lines[0], "t08=1:00 t09=1:01 t0a=2:ffa6,2:0000,2:005a t0b=2:0000") != NULL &&
+                  strstr(g_log_lines[0], "truncated@") == NULL,
+                  "v6d-cphudd-a: JUNC with 0x0A/0x0B -> %s", g_log_n ? g_log_lines[0] : "(none)");
+        }
+
+        /* 8b: Synthetic 5202 WITHOUT 0x08..0x0B -> explicit absent markers + blank src */
+        {
+            uint8_t strm[64];
+            unsigned sp = 0u;
+            PUSH_INV(strm, sp, 0x00, 6);
+            PUSH_INV(strm, sp, 0x01, 6);
+            PUSH_INV(strm, sp, 0x02, 17);
+            PUSH_INV(strm, sp, 0x03, 5);
+            PUSH_INV(strm, sp, 0x05, 8);
+            PUSH_INV(strm, sp, 0x06, 8);
+            PUSH_INV(strm, sp, 0x07, 5);
+
+            g_log_n = 0;
+            FEED_JUNC_STREAM(101u, 2u, 55u, 7u, 2u, 0u, 2u, 0u, 0u, strm, sp);
+            CHECK(g_log_n == 1 &&
+                  strstr(g_log_lines[0], "rgdiag: JUNC seq=101 idx=2 t=2 blen=55 ntlv=7 src= ") != NULL &&
+                  strstr(g_log_lines[0], "tlvs=00:6,01:6,02:17,03:5,05:8,06:8,07:5 ") != NULL &&
+                  strstr(g_log_lines[0], "t08=absent t09=absent t0a=absent t0b=absent") != NULL,
+                  "v6d-cphudd-b: JUNC absent markers + blank src -> %s", g_log_n ? g_log_lines[0] : "(none)");
+        }
+
+        /* 8c: Truncated 5202 -> truncated@62 marker + partial 0x08 preserved, 0x09..0x0B absent */
+        {
+            uint8_t strm[64];
+            unsigned sp = 0u;
+            static const uint8_t v08[1] = { 0x00 };
+            PUSH_INV(strm, sp, 0x00, 6);
+            PUSH_INV(strm, sp, 0x01, 6);
+            PUSH_INV(strm, sp, 0x02, 14);
+            PUSH_INV(strm, sp, 0x03, 5);
+            PUSH_INV(strm, sp, 0x08, 5);
+            PUSH_VAL(strm, sp, 0x08, v08, 1);
+
+            g_log_n = 0;
+            FEED_JUNC_STREAM(102u, 18u, 64u, 5u, 29u, 1u, 3u, 0x80000000u | 62u, 0x01u, strm, sp);
+            CHECK(g_log_n == 1 &&
+                  strstr(g_log_lines[0], "t08=1:00 t09=absent t0a=absent t0b=absent truncated@62") != NULL,
+                  "v6d-cphudd-c: JUNC truncated@62 -> %s", g_log_n ? g_log_lines[0] : "(none)");
+        }
+
+        /* 8d: 28-TLV multi-chunk (>126 B stream, 2 chunks) reassembled into one JUNC line */
+        {
+            uint8_t strm[512];
+            unsigned sp = 0u, k;
+            static const uint8_t v08[1] = { 0x00 };
+            static const uint8_t v09[1] = { 0x01 };
+            static const uint8_t v0b[2] = { 0x00, 0xB4 };
+            PUSH_INV(strm, sp, 0x00, 6);
+            for (k = 0u; k < 7u; k++) PUSH_INV(strm, sp, 0x20u + k, 5);
+            PUSH_INV(strm, sp, 0x08, 5);
+            PUSH_INV(strm, sp, 0x09, 5);
+            for (k = 0u; k < 15u; k++) PUSH_INV(strm, sp, 0x0A, 6);
+            PUSH_INV(strm, sp, 0x0B, 6);
+            PUSH_INV(strm, sp, 0x01, 6);
+            PUSH_INV(strm, sp, 0x03, 5);
+            PUSH_VAL(strm, sp, 0x08, v08, 1);
+            PUSH_VAL(strm, sp, 0x09, v09, 1);
+            for (k = 0u; k < 15u; k++) {
+                uint8_t ang[2] = { 0x00, (uint8_t)(k * 15u) };
+                PUSH_VAL(strm, sp, 0x0A, ang, 2);
+            }
+            PUSH_VAL(strm, sp, 0x0B, v0b, 2);
+
+            g_log_n = 0;
+            FEED_JUNC_STREAM(110u, 42u, 158u, 28u, 31u, 1u, 4u, 0u, 0x0F0Fu, strm, sp);
+            CHECK(g_log_n == 1 &&
+                  strstr(g_log_lines[0], "idx=42 t=31 blen=158 ntlv=28 src=apple ") != NULL &&
+                  strstr(g_log_lines[0], ",0b:6,01:6,03:5 ") != NULL &&
+                  strstr(g_log_lines[0], "t0b=2:00b4") != NULL &&
+                  strstr(g_log_lines[0], "overflow") == NULL &&
+                  strstr(g_log_lines[0], "chunk_gap") == NULL,
+                  "v6d-cphudd-d: 28-TLV 2-chunk reassembly -> %s", g_log_n ? g_log_lines[0] : "(none)");
+        }
+
+        #undef FEED_JUNC_STREAM
+        #undef PUSH_INV
+        #undef PUSH_VAL
     }
 
     printf("\n%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASS",

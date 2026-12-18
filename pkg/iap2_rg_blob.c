@@ -556,6 +556,24 @@ struct rg_state {
     uint8_t  t8_cur_valid;
     uint8_t  t8_locked;
     uint8_t  t8_icon;
+
+    /* v3func6d (2026-12-18, Muse 5202 angle diag brief):
+     *   - keyed 32-slot dedup ring for JUNC stage-19 lines (emit first frame
+     *     per ManeuverIndex + any change in type/blen/TLV list/0x08..0x0B/trunc).
+     *   - hard 0x5201 data-source criteria counters (0x13 presence & 0x0D
+     *     65535 sentinel), cleared on rg_m_clear(). */
+    uint32_t c_src_5201_n;       /* 0x5201 packets observed in current session */
+    uint32_t c_src_0x13_n;       /* ... carrying TLV 0x13 (SourceName) */
+    uint32_t c_src_sent_n;       /* ... carrying 0xFFFF sentinel in TLV 0x0D */
+    uint32_t junc_dedup_wr;      /* ring write pointer for junc_dedup[] */
+    uint16_t junc_msg_id;        /* monotonic message id for stage-19 reassembly */
+    uint16_t junc_pad;
+    struct {
+        uint32_t sig;            /* FNV-1a over blen + id:len list + 0x08..0x0B raw + trunc */
+        uint16_t key;            /* ManeuverIndex (0xFFFF if absent) */
+        uint8_t  type;           /* ManeuverType (0xFF if absent) */
+        uint8_t  valid;          /* 1 = slot occupied */
+    } junc_dedup[RG_MAX_MANEUVER];
 };
 /* 'used' is load-bearing: blob code never names S (all access is via
  * base + RG_STATE_VADDR), so without it the compiler drops the storage
@@ -714,8 +732,16 @@ static void rg_m_clear(struct rg_state *s)
         s->mring[i].valid = 0u;
         s->mring[i].key = 0u;
         s->mring[i].type = 0u;
+        s->junc_dedup[i].valid = 0u;
+        s->junc_dedup[i].key = 0u;
+        s->junc_dedup[i].type = 0u;
+        s->junc_dedup[i].sig = 0u;
     }
     s->m_wr = 0u;
+    s->junc_dedup_wr = 0u;
+    s->c_src_5201_n = 0u;
+    s->c_src_0x13_n = 0u;
+    s->c_src_sent_n = 0u;
 }
 
 static int rg_m_find_ex(const struct rg_state *s, uint16_t key,
@@ -1338,6 +1364,200 @@ rg_t8_maybe_lock(struct rg_state *s, uint32_t base)
     if (rl > RG_ROAD_MAX) rl = RG_ROAD_MAX;
     for (i = 0; i < rl; i++) ((uint8_t *)&dg + 32u)[i] = s->t8_first_road[i];
     rg_diag_send(s, &dg);
+}
+
+/* v3func6d (2026-12-18, Muse 5202 roundabout angle diag brief):
+ * Stage 19 -- compact unbounded 0x5202 TLV inventory + raw 0x08..0x0B values.
+ *
+ * Wire layout reuses the frozen 160 B struct rg_diag without growing it:
+ *   c1    = (midx << 16) | (blen & 0xFFFF)   [midx=0xFFFF if 0x01 absent]
+ *   c2    = (tlv_total << 16) | (mt << 8) | src_code
+ *           [mt=0xFF if 0x03 absent; src_code: 0=unknown/blank, 1=apple, 2=baidu]
+ *   c4    = (msg_id << 16) | (total_chunks << 8) | chunk_idx
+ *   pkt   = truncated ? (0x80000000 | (trunc_off & 0x7FFFFFFF)) : 0
+ *   ok    = payload byte count in this chunk (0..126)
+ *   err   = bit0..3: 0x08/0x09/0x0A/0x0B present
+ *           bit8..15: count of 0x0A occurrences (clamped to 255)
+ *           bit16: single 0x08..0x0B value exceeded 64 B cap (explicitly flagged)
+ *           bit17: chunk count exceeded 255 cap (explicitly flagged)
+ *   payload (126 B, skipping stage@102 and flags@103):
+ *           [32..101]  70 B  +  [104..159]  56 B
+ *   stage = 19
+ *   flags = bit0: 1 if final chunk of msg_id
+ *
+ * Payload stream format (contiguous across chunks 0..total_chunks-1):
+ *   1) tlv_total entries of 4 B each: [u16 LE id][u16 LE total_tlv_len]
+ *   2) for each occurrence of id in {0x08,0x09,0x0A,0x0B} in wire order:
+ *        [u8 id][u16 LE raw_len][raw_len B raw value bytes]
+ */
+#define RG_JUNC_STAGE       19u
+#define RG_JUNC_CHUNK_MAX   126u
+#define RG_JUNC_VAL_CAP     64u
+#define RG_JUNC_ERR_VALCAP  (1u << 16)
+#define RG_JUNC_ERR_CHKCAP  (1u << 17)
+
+static uint32_t rg_fnv1a_byte(uint32_t h, uint8_t b)
+{
+    h ^= (uint32_t)b;
+    return h * 16777619u;
+}
+
+static uint32_t rg_fnv1a_u16(uint32_t h, uint16_t v)
+{
+    h = rg_fnv1a_byte(h, (uint8_t)(v & 0xFFu));
+    return rg_fnv1a_byte(h, (uint8_t)((v >> 8) & 0xFFu));
+}
+
+/* Hard 0x5201 data-source criteria (brief #4):
+ *   1 (apple): >=2 0x5201 samples, every sample had 0x13, 0x0D never had 65535.
+ *   2 (baidu): >=2 0x5201 samples, 0x13 appeared <=1 time (first frame only),
+ *              and 0x0D 65535 sentinel appeared repeatedly (>=2).
+ *   0 (blank): insufficient or mixed evidence -- never guess. */
+static uint8_t rg_src_classify(const struct rg_state *s)
+{
+    if (s->c_src_5201_n < 2u) return 0u;
+    if (s->c_src_0x13_n == s->c_src_5201_n && s->c_src_sent_n == 0u) return 1u;
+    if (s->c_src_0x13_n <= 1u && s->c_src_sent_n >= 2u) return 2u;
+    return 0u;
+}
+
+struct rg_junc_ctx {
+    struct rg_state *s;
+    uint32_t c1, c2, pkt, err;
+    uint16_t msg_id;
+    uint8_t  total_chunks;
+    uint8_t  chunk_idx;
+    uint8_t  used;
+    uint8_t  buf[RG_JUNC_CHUNK_MAX];
+};
+
+static void __attribute__((noinline))
+rg_junc_flush_chunk(struct rg_junc_ctx *jc, uint8_t is_last)
+{
+    struct rg_diag dg;
+    uint8_t *p1, *p2;
+    uint32_t k;
+    if (jc->chunk_idx >= jc->total_chunks) return;
+    rg_memset(&dg, 0, sizeof dg);
+    dg.magic = RG_DIAG_MAGIC;
+    dg.seq   = ++jc->s->dg_seq;
+    dg.c1    = jc->c1;
+    dg.c2    = jc->c2;
+    dg.c4    = ((uint32_t)jc->msg_id << 16) |
+               ((uint32_t)jc->total_chunks << 8) |
+               (uint32_t)jc->chunk_idx;
+    dg.pkt   = jc->pkt;
+    dg.ok    = (uint32_t)jc->used;
+    dg.err   = jc->err;
+    p1 = (uint8_t *)&dg + 32u;
+    p2 = (uint8_t *)&dg + 104u;
+    for (k = 0; k < (uint32_t)jc->used && k < 70u; k++) p1[k] = jc->buf[k];
+    for (; k < (uint32_t)jc->used; k++) p2[k - 70u] = jc->buf[k];
+    dg.stage = RG_JUNC_STAGE;
+    dg.flags = is_last ? 1u : 0u;
+    rg_diag_send(jc->s, &dg);
+    jc->chunk_idx++;
+    jc->used = 0u;
+}
+
+static void rg_junc_push(struct rg_junc_ctx *jc, const uint8_t *src, uint32_t n)
+{
+    uint32_t i;
+    for (i = 0; i < n; i++) {
+        if (jc->used == (uint8_t)RG_JUNC_CHUNK_MAX) {
+            if (jc->chunk_idx + 1u >= jc->total_chunks) return;
+            rg_junc_flush_chunk(jc, 0u);
+        }
+        jc->buf[jc->used++] = src[i];
+    }
+}
+
+static void __attribute__((noinline))
+rg_junc_emit(struct rg_state *s, const uint8_t *body, uint32_t blen,
+             uint16_t midx, uint8_t mt, uint32_t tlv_total,
+             uint8_t truncated, uint32_t trunc_off, uint32_t sig,
+             uint32_t stream_bytes, uint32_t err_flags)
+{
+    uint32_t i, off, nchunks;
+    struct rg_junc_ctx jc;
+
+    /* Keyed dedup ring: suppress identical (midx, mt, sig) repeats; emit first
+     * frame for each maneuver and any change in type/blen/TLV list/0x08..0x0B. */
+    for (i = 0; i < (uint32_t)RG_MAX_MANEUVER; i++) {
+        if (s->junc_dedup[i].valid && s->junc_dedup[i].key == midx) {
+            if (s->junc_dedup[i].type == mt && s->junc_dedup[i].sig == sig)
+                return;
+            s->junc_dedup[i].type = mt;
+            s->junc_dedup[i].sig  = sig;
+            goto do_emit;
+        }
+    }
+    i = s->junc_dedup_wr & ((uint32_t)RG_MAX_MANEUVER - 1u);
+    s->junc_dedup[i].valid = 1u;
+    s->junc_dedup[i].key   = midx;
+    s->junc_dedup[i].type  = mt;
+    s->junc_dedup[i].sig   = sig;
+    s->junc_dedup_wr++;
+
+do_emit:
+    nchunks = (stream_bytes == 0u)
+            ? 1u
+            : ((stream_bytes + (uint32_t)RG_JUNC_CHUNK_MAX - 1u) /
+               (uint32_t)RG_JUNC_CHUNK_MAX);
+    if (nchunks > 255u) {
+        nchunks = 255u;
+        err_flags |= RG_JUNC_ERR_CHKCAP;
+    }
+
+    jc.s = s;
+    jc.c1 = ((uint32_t)midx << 16) | (blen & 0xFFFFu);
+    jc.c2 = ((tlv_total & 0xFFFFu) << 16) |
+            ((uint32_t)mt << 8) |
+            (uint32_t)rg_src_classify(s);
+    jc.pkt = truncated ? (0x80000000u | (trunc_off & 0x7FFFFFFFu)) : 0u;
+    jc.err = err_flags;
+    jc.msg_id = ++s->junc_msg_id;
+    jc.total_chunks = (uint8_t)nchunks;
+    jc.chunk_idx = 0u;
+    jc.used = 0u;
+
+    /* Pass A: full ordered TLV inventory [u16 LE id][u16 LE tl] (unbounded). */
+    off = 0u;
+    while (off + 4u <= blen) {
+        uint32_t tl = be16(body + off);
+        uint16_t pid;
+        uint8_t ent[4];
+        if (tl < 4u || off + tl > blen) break;
+        pid = be16(body + off + 2u);
+        ent[0] = (uint8_t)(pid & 0xFFu);
+        ent[1] = (uint8_t)((pid >> 8) & 0xFFu);
+        ent[2] = (uint8_t)(tl & 0xFFu);
+        ent[3] = (uint8_t)((tl >> 8) & 0xFFu);
+        rg_junc_push(&jc, ent, 4u);
+        off += tl;
+    }
+
+    /* Pass B: raw bytes for every 0x08/0x09/0x0A/0x0B occurrence in wire order. */
+    off = 0u;
+    while (off + 4u <= blen) {
+        uint32_t tl = be16(body + off);
+        uint16_t pid;
+        if (tl < 4u || off + tl > blen) break;
+        pid = be16(body + off + 2u);
+        if (pid >= 0x08u && pid <= 0x0Bu) {
+            uint32_t vlen = tl - 4u;
+            uint32_t clen = (vlen > RG_JUNC_VAL_CAP) ? RG_JUNC_VAL_CAP : vlen;
+            uint8_t hdr[3];
+            hdr[0] = (uint8_t)pid;
+            hdr[1] = (uint8_t)(clen & 0xFFu);
+            hdr[2] = (uint8_t)((clen >> 8) & 0xFFu);
+            rg_junc_push(&jc, hdr, 3u);
+            if (clen > 0u) rg_junc_push(&jc, body + off + 4u, clen);
+        }
+        off += tl;
+    }
+
+    rg_junc_flush_chunk(&jc, 1u);
 }
 
 static void rg_emit_if_changed(struct rg_state *s, uint32_t base)
@@ -2517,6 +2737,33 @@ static void rg_handle_5201(struct rg_state *s, uint32_t base,
         s->cur_index = -1;
         return;
     }
+    /* v3func6d (brief #4): hard data-source criteria on every non-hard-end
+     * 0x5201 (direct unbounded walk so TLV 0x13 past slot 20 cannot be missed). */
+    {
+        uint32_t off = 0u;
+        uint8_t saw_13 = 0u, saw_sent = 0u;
+        while (off + 4u <= blen) {
+            uint32_t tl = be16(body + off);
+            uint16_t pid;
+            if (tl < 4u || off + tl > blen) break;
+            pid = be16(body + off + 2u);
+            if (pid == 0x13u) {
+                saw_13 = 1u;
+            } else if (pid == 0x0Du && tl >= 6u) {
+                uint32_t j, vlen = tl - 4u;
+                for (j = 0u; j + 1u < vlen; j += 2u) {
+                    if (be16(body + off + 4u + j) == 0xFFFFu) {
+                        saw_sent = 1u;
+                        break;
+                    }
+                }
+            }
+            off += tl;
+        }
+        s->c_src_5201_n++;
+        if (saw_13)   s->c_src_0x13_n++;
+        if (saw_sent) s->c_src_sent_n++;
+    }
     if ((f = rg_find(t, n, 0x01)) && f->vlen >= 1) {
         uint8_t st = f->val[0];
         /* v3func4g-fix1 (2026-11-22, Muse brief §5): the 0 -> non-zero
@@ -2716,29 +2963,97 @@ static void rg_handle_5201(struct rg_state *s, uint32_t base,
 static void rg_handle_5202(struct rg_state *s, uint32_t base,
                            const uint8_t *body, uint32_t blen)
 {
+    uint32_t off = 0u, tlv_total = 0u, trunc_off = 0u;
+    uint32_t stream_bytes = 0u, err_flags = 0u, n_0a = 0u;
+    uint32_t sig = 2166136261u;
+    uint16_t midx = 0xFFFFu;
+    uint8_t  mt = 0xFFu;
+    uint8_t  has_idx = 0u, has_mt = 0u, truncated = 0u;
+    const uint8_t *desc_p = 0;
+    uint32_t desc_len = 0u;
+
     rg_pending_tick(s, base);
-    struct tlv t[12];
-    uint32_t n = rg_tlv_scan(body, blen, t, 12);
-    const struct tlv *fi = rg_find(t, n, 0x01);   /* ManeuverIndex */
-    const struct tlv *fd = rg_find(t, n, 0x02);   /* ManeuverDescription */
-    const struct tlv *ft = rg_find(t, n, 0x03);   /* ManeuverType */
+
     /* v3func4d (2026-11-18): keep the last 0x5202 body so a stage-12 trigger
      * on a later 0x5201 can attach it verbatim. Truncated at 64 B -- the
      * attested 0x5202 is ~10 B and c_d5202_len records the true (clamped) size. */
     s->c_d5202_len = (uint8_t)(blen > sizeof s->c_d5202 ? sizeof s->c_d5202 : blen);
     rg_memcpy(s->c_d5202, body, s->c_d5202_len);
     if (!s->visible) s->c_upd5202_hidden++;   /* v3func2: is the distance stream still alive while hidden? */
-    if (fi && ft && fi->vlen >= 2 && ft->vlen >= 1) {
-        uint16_t idx = be16(fi->val);
-        uint8_t mt = ft->val[0];
+
+    /* v3func6d (brief #5): direct unbounded TLV walk (replaces struct tlv t[12]).
+     * Never silently drops TLVs regardless of count; stops safely on boundary
+     * overrun and marks truncated@<offset>. */
+    sig = rg_fnv1a_u16(sig, (uint16_t)(blen & 0xFFFFu));
+    while (off < blen) {
+        uint32_t tl, vlen;
+        uint16_t pid;
+        const uint8_t *val;
+        if (off + 4u > blen) {
+            truncated = 1u;
+            trunc_off = off;
+            break;
+        }
+        tl = be16(body + off);
+        if (tl < 4u || off + tl > blen) {
+            truncated = 1u;
+            trunc_off = off;
+            break;
+        }
+        pid = be16(body + off + 2u);
+        val = body + off + 4u;
+        vlen = tl - 4u;
+
+        /* Production fields (first occurrence wins, matching prior rg_find). */
+        if (pid == 0x01u && !has_idx && vlen >= 2u) {
+            midx = be16(val);
+            has_idx = 1u;
+        } else if (pid == 0x02u && !desc_p) {
+            desc_p = val;
+            desc_len = vlen;
+        } else if (pid == 0x03u && !has_mt && vlen >= 1u) {
+            mt = val[0];
+            has_mt = 1u;
+        }
+
+        /* Diagnostic inventory + raw 0x08..0x0B accounting + dedup signature. */
+        sig = rg_fnv1a_u16(sig, pid);
+        sig = rg_fnv1a_u16(sig, (uint16_t)(tl & 0xFFFFu));
+        tlv_total++;
+        stream_bytes += 4u;
+
+        if (pid >= 0x08u && pid <= 0x0Bu) {
+            uint32_t clen = (vlen > RG_JUNC_VAL_CAP) ? RG_JUNC_VAL_CAP : vlen;
+            uint32_t k;
+            if (vlen > RG_JUNC_VAL_CAP) err_flags |= RG_JUNC_ERR_VALCAP;
+            err_flags |= (1u << (pid - 0x08u));
+            if (pid == 0x0Au && n_0a < 255u) n_0a++;
+            stream_bytes += 3u + clen;
+            sig = rg_fnv1a_byte(sig, (uint8_t)pid);
+            sig = rg_fnv1a_u16(sig, (uint16_t)(clen & 0xFFFFu));
+            for (k = 0u; k < clen; k++) sig = rg_fnv1a_byte(sig, val[k]);
+        }
+
+        off += tl;
+    }
+    err_flags |= ((n_0a & 0xFFu) << 8);
+    sig = rg_fnv1a_byte(sig, truncated);
+    sig = rg_fnv1a_u16(sig, (uint16_t)(trunc_off & 0xFFFFu));
+
+    /* Production maneuver cache update (unchanged behaviour; icon map untouched). */
+    if (has_idx && has_mt) {
         uint8_t mflags = 0u;
         /* v3func6c (Item 1): mark t=53 ramp/exit maneuvers at table-fill time
          * from the full (untruncated) 0x5202 TLV 0x02 description. */
-        if (mt == MT_CHANGE_HIGHWAY_RIGHT && fd && fd->vlen >= 6u &&
-            rg_desc_has_ramp_kw(fd->val, fd->vlen))
+        if (mt == MT_CHANGE_HIGHWAY_RIGHT && desc_p && desc_len >= 6u &&
+            rg_desc_has_ramp_kw(desc_p, desc_len))
             mflags = RG_M_FORK;
-        rg_m_put(s, idx, mt, mflags);
+        rg_m_put(s, midx, mt, mflags);
     }
+
+    rg_junc_emit(s, body, blen, midx, mt, tlv_total, truncated, trunc_off,
+                 sig, stream_bytes, err_flags);
+
     rg_t8_maybe_lock(s, base);
     rg_emit_if_changed(s, base);
 }

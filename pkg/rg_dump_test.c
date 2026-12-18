@@ -1149,6 +1149,274 @@ int main(void)
         #undef SEND_5201_IDX
     }
 
+    /* ---- v3func6d (2026-12-18): 5202 roundabout angle diag (stage 19) ----
+     * Verifies:
+     *   6d-a: synthetic roundabout 5202 WITH 0x08/0x09/multiple 0x0A/0x0B
+     *         (Apple source hard criterion, ordered TLV list, raw values, icon unchanged=1)
+     *   6d-b: synthetic 5202 WITHOUT 0x08..0x0B (absent flags, Baidu & unknown source)
+     *   6d-c: truncated 5202 boundary safety (mid-TLV overrun & 2-byte stub header)
+     *   6d-d: >24 TLVs (28 TLVs w/ 16x 0x0A + tail 0x0B + tail 0x01/0x03) unbounded
+     *         multi-chunk stream, zero silent drop
+     *   6d-e: keyed dedup ring (same idx+type+list suppressed; changed value re-emitted;
+     *         cleared on hard end) */
+    {
+        uint8_t sbuf[2048];
+        uint32_t slen;
+        int jcnt;
+
+        #define ADD_TLV(dst, p, id, vptr, vl) do { \
+            uint32_t _tl = 4u + (uint32_t)(vl); \
+            (dst)[(p)++] = (uint8_t)(_tl >> 8); (dst)[(p)++] = (uint8_t)(_tl & 0xFFu); \
+            (dst)[(p)++] = (uint8_t)((id) >> 8); (dst)[(p)++] = (uint8_t)((id) & 0xFFu); \
+            if ((vl) > 0u) { memcpy((dst) + (p), (vptr), (vl)); (p) += (vl); } \
+        } while (0)
+
+        #define REASSEMBLE_STAGE19(out_buf, out_len, out_cnt, last_dg) do { \
+            int _k; (out_len) = 0u; (out_cnt) = 0; \
+            for (_k = 0; _k < g_diag_capture_n; _k++) { \
+                const struct rg_diag *_d = &g_diag_capture[_k]; \
+                if (_d->stage != RG_JUNC_STAGE) continue; \
+                const uint8_t *_p1 = (const uint8_t *)_d + 32u; \
+                const uint8_t *_p2 = (const uint8_t *)_d + 104u; \
+                uint32_t _n = _d->ok, _j; \
+                for (_j = 0u; _j < _n && (out_len) < sizeof(out_buf); _j++) \
+                    (out_buf)[(out_len)++] = (_j < 70u) ? _p1[_j] : _p2[_j - 70u]; \
+                (last_dg) = *_d; \
+                (out_cnt)++; \
+            } \
+        } while (0)
+
+        /* 6d-a: Apple source (2x 5201 with 0x13, no 65535) + roundabout 5202 with 0x0A/0x0B */
+        {
+            static const uint8_t apple_5201[] = {
+                0x00, 0x05, 0x00, 0x01, 0x01,
+                0x00, 0x06, 0x00, 0x0D, 0x00, 0x0F,
+                0x00, 0x0F, 0x00, 0x13, 'A','p','p','l','e',' ','M','a','p','s', 0x00
+            };
+            uint8_t b5202[256];
+            uint32_t bp = 0u;
+            static const uint8_t v_cid[2]  = { 0x00, 0x10 };
+            static const uint8_t v_idx[2]  = { 0x00, 0x0F }; /* idx 15 */
+            static const uint8_t v_desc[]  = { 0xE4, 0xB8, 0x9C, 0xE6, 0xB5, 0xB7, 0xE8, 0xB7, 0xAF, 0x00 }; /* "东海路" */
+            static const uint8_t v_mt[1]   = { 29u };        /* ROUNDABOUT_EXIT_2 */
+            static const uint8_t v_side[1] = { 0x00 };       /* DrivingSide right */
+            static const uint8_t v_jt[1]   = { 0x01 };       /* JunctionType roundabout */
+            static const uint8_t v_a1[2]   = { 0xFF, 0xA6 }; /* -90 (raw) */
+            static const uint8_t v_a2[2]   = { 0x00, 0x00 }; /*   0 (raw) */
+            static const uint8_t v_a3[2]   = { 0x00, 0x5A }; /* +90 (raw) */
+            static const uint8_t v_ex[2]   = { 0x00, 0x00 }; /* exit angle raw */
+            struct rg_diag ld;
+            memset(&ld, 0, sizeof ld);
+            memset(&S, 0, sizeof S);
+            S.cur_index = -1;
+
+            rg_handle_5201(&S, 0, apple_5201, (uint32_t)sizeof apple_5201);
+            rg_handle_5201(&S, 0, apple_5201, (uint32_t)sizeof apple_5201);
+
+            ADD_TLV(b5202, bp, 0x00, v_cid,  2u);
+            ADD_TLV(b5202, bp, 0x01, v_idx,  2u);
+            ADD_TLV(b5202, bp, 0x02, v_desc, sizeof v_desc);
+            ADD_TLV(b5202, bp, 0x03, v_mt,   1u);
+            ADD_TLV(b5202, bp, 0x08, v_side, 1u);
+            ADD_TLV(b5202, bp, 0x09, v_jt,   1u);
+            ADD_TLV(b5202, bp, 0x0A, v_a1,   2u);
+            ADD_TLV(b5202, bp, 0x0A, v_a2,   2u);
+            ADD_TLV(b5202, bp, 0x0A, v_a3,   2u);
+            ADD_TLV(b5202, bp, 0x0B, v_ex,   2u);
+
+            g_diag_capture_n = 0;
+            g_capture_count = 0;
+            rg_handle_5202(&S, 0, b5202, bp);
+            REASSEMBLE_STAGE19(sbuf, slen, jcnt, ld);
+
+            /* Verify: 1 chunk, 10 TLVs, src=1(apple), 0x08..0x0B all present, 3x 0x0A,
+             * not truncated, stream bytes = 10*4 + (4+4+5+5+5+5) = 68 B, icon stays 1 */
+            CHECK(jcnt == 1 && (ld.c1 >> 16) == 15u && (ld.c1 & 0xFFFFu) == bp &&
+                  (ld.c2 >> 16) == 10u && ((ld.c2 >> 8) & 0xFFu) == 29u &&
+                  (ld.c2 & 0xFFu) == 1u && ld.pkt == 0u &&
+                  (ld.err & 0x0Fu) == 0x0Fu && ((ld.err >> 8) & 0xFFu) == 3u &&
+                  slen == 68u && sbuf[0] == 0x00u && sbuf[36] == 0x0Bu &&
+                  g_capture.icon == 1u,
+                  "v6d-a: synthetic roundabout 5202 w/ 0x0A/0x0B (cnt=%d ntlv=%u src=%u err=0x%x slen=%u icon=%u)",
+                  jcnt, (unsigned)(ld.c2 >> 16), (unsigned)(ld.c2 & 0xFFu),
+                  (unsigned)ld.err, (unsigned)slen, (unsigned)g_capture.icon);
+        }
+
+        /* 6d-b: synthetic 5202 WITHOUT 0x08..0x0B + unknown/Baidu source criteria */
+        {
+            static const uint8_t baidu_first[] = {
+                0x00, 0x05, 0x00, 0x01, 0x03,
+                0x00, 0x0B, 0x00, 0x13, 'B','a','i','d','u','M', 0x00
+            };
+            static const uint8_t baidu_sent[] = {
+                0x00, 0x05, 0x00, 0x01, 0x01,
+                0x00, 0x06, 0x00, 0x0D, 0xFF, 0xFF
+            };
+            uint8_t b5202[64];
+            uint32_t bp = 0u;
+            static const uint8_t v_cid[2] = { 0x00, 0x10 };
+            static const uint8_t v_idx[2] = { 0x00, 0x02 };
+            static const uint8_t v_mt[1]  = { 2u };
+            struct rg_diag ld1, ld2;
+            int jc1, jc2;
+            memset(&ld1, 0, sizeof ld1);
+            memset(&ld2, 0, sizeof ld2);
+            memset(&S, 0, sizeof S);
+            S.cur_index = -1;
+
+            ADD_TLV(b5202, bp, 0x00, v_cid, 2u);
+            ADD_TLV(b5202, bp, 0x01, v_idx, 2u);
+            ADD_TLV(b5202, bp, 0x03, v_mt,  1u);
+
+            /* Only 1x 5201 -> src MUST be 0 (blank, never guess) */
+            rg_handle_5201(&S, 0, baidu_first, (uint32_t)sizeof baidu_first);
+            g_diag_capture_n = 0;
+            rg_handle_5202(&S, 0, b5202, bp);
+            REASSEMBLE_STAGE19(sbuf, slen, jc1, ld1);
+
+            /* 2x Baidu sentinel 5201 -> src MUST be 2 (baidu); new idx=3 */
+            rg_handle_5201(&S, 0, baidu_sent, (uint32_t)sizeof baidu_sent);
+            rg_handle_5201(&S, 0, baidu_sent, (uint32_t)sizeof baidu_sent);
+            b5202[11] = 0x03u; /* idx 3 */
+            g_diag_capture_n = 0;
+            rg_handle_5202(&S, 0, b5202, bp);
+            REASSEMBLE_STAGE19(sbuf, slen, jc2, ld2);
+
+            CHECK(jc1 == 1 && (ld1.c2 & 0xFFu) == 0u && (ld1.err & 0x0Fu) == 0u &&
+                  jc2 == 1 && (ld2.c2 & 0xFFu) == 2u && (ld2.err & 0x0Fu) == 0u &&
+                  (ld2.c2 >> 16) == 3u && slen == 12u,
+                  "v6d-b: no 0x08..0x0B absent + src blank@1sample(%u) then baidu(%u) ntlv=%u",
+                  (unsigned)(ld1.c2 & 0xFFu), (unsigned)(ld2.c2 & 0xFFu),
+                  (unsigned)(ld2.c2 >> 16));
+        }
+
+        /* 6d-c: truncated 5202 boundary safety (2-byte stub + len-overrun) */
+        {
+            uint8_t b_stub[20];
+            uint32_t bp = 0u;
+            static const uint8_t v_idx[2] = { 0x00, 0x12 };
+            static const uint8_t v_mt[1]  = { 29u };
+            struct rg_diag ld1, ld2;
+            int jc1, jc2;
+            memset(&ld1, 0, sizeof ld1);
+            memset(&ld2, 0, sizeof ld2);
+            memset(&S, 0, sizeof S);
+            S.cur_index = -1;
+
+            ADD_TLV(b_stub, bp, 0x01, v_idx, 2u); /* 6 B -> off 6 */
+            ADD_TLV(b_stub, bp, 0x03, v_mt,  1u); /* 5 B -> off 11 */
+            /* 2-byte trailing stub at off 11 (like real 64 B cut 00 05) */
+            b_stub[bp++] = 0x00; b_stub[bp++] = 0x05;
+            g_diag_capture_n = 0;
+            rg_handle_5202(&S, 0, b_stub, bp);
+            REASSEMBLE_STAGE19(sbuf, slen, jc1, ld1);
+
+            /* Full 4B header whose tl=12 overruns blen at off 11 */
+            b_stub[11] = 0x00; b_stub[12] = 0x0C;
+            b_stub[13] = 0x00; b_stub[14] = 0x0B;
+            b_stub[15] = 0x12; b_stub[16] = 0x34;
+            b_stub[5] = 0x13u; /* idx 19 */
+            g_diag_capture_n = 0;
+            rg_handle_5202(&S, 0, b_stub, 17u);
+            REASSEMBLE_STAGE19(sbuf, slen, jc2, ld2);
+
+            CHECK(jc1 == 1 && (ld1.c2 >> 16) == 2u && ld1.pkt == (0x80000000u | 11u) &&
+                  jc2 == 1 && (ld2.c2 >> 16) == 2u && ld2.pkt == (0x80000000u | 11u),
+                  "v6d-c: truncated 5202 stops safely (stub pkt=0x%x overrun pkt=0x%x)",
+                  (unsigned)ld1.pkt, (unsigned)ld2.pkt);
+        }
+
+        /* 6d-d: >24 TLVs (28 TLVs: 16x 0x0A + tail 0x0B + tail 0x01/0x03) unbounded multi-chunk */
+        {
+            uint8_t b_big[512];
+            uint32_t bp = 0u;
+            uint32_t k;
+            static const uint8_t v_cid[2]  = { 0x00, 0x10 };
+            static const uint8_t v_side[1] = { 0x00 };
+            static const uint8_t v_jt[1]   = { 0x01 };
+            static const uint8_t v_ex[2]   = { 0x00, 0xB4 }; /* 180 raw */
+            static const uint8_t v_idx[2]  = { 0x00, 0x2A }; /* idx 42 at TAIL */
+            static const uint8_t v_mt[1]   = { 31u };        /* EXIT_4 at TAIL */
+            uint8_t dummy[1] = { 0x00 };
+            uint8_t out_mt = 0xFFu;
+            struct rg_diag ld;
+            memset(&ld, 0, sizeof ld);
+            memset(&S, 0, sizeof S);
+            S.cur_index = -1;
+
+            ADD_TLV(b_big, bp, 0x00, v_cid, 2u);            /* #1 */
+            for (k = 0u; k < 7u; k++)                       /* #2..#8: dummy 0x20..0x26 */
+                ADD_TLV(b_big, bp, (uint16_t)(0x20u + k), dummy, 1u);
+            ADD_TLV(b_big, bp, 0x08, v_side, 1u);           /* #9 */
+            ADD_TLV(b_big, bp, 0x09, v_jt,   1u);           /* #10 */
+            for (k = 0u; k < 15u; k++) {                    /* #11..#25: 15x 0x0A */
+                uint8_t ang[2] = { 0x00, (uint8_t)(k * 15u) };
+                ADD_TLV(b_big, bp, 0x0A, ang, 2u);
+            }
+            ADD_TLV(b_big, bp, 0x0B, v_ex,  2u);            /* #26 */
+            ADD_TLV(b_big, bp, 0x01, v_idx, 2u);            /* #27 (past old 12 & 24 caps!) */
+            ADD_TLV(b_big, bp, 0x03, v_mt,  1u);            /* #28 (past old 12 & 24 caps!) */
+
+            g_diag_capture_n = 0;
+            rg_handle_5202(&S, 0, b_big, bp);
+            REASSEMBLE_STAGE19(sbuf, slen, jcnt, ld);
+
+            /* 28*4 = 112 B inventory + (4 + 4 + 15*5 + 5) = 88 B raw = 200 B -> 2 chunks */
+            CHECK(jcnt == 2 && (ld.c2 >> 16) == 28u &&
+                  (ld.c1 >> 16) == 42u && ((ld.c2 >> 8) & 0xFFu) == 31u &&
+                  ((ld.err >> 8) & 0xFFu) == 15u && (ld.err & 0x0Fu) == 0x0Fu &&
+                  slen == 200u && rg_m_find(&S, 42u, &out_mt) && out_mt == 31u,
+                  "v6d-d: 28 TLVs unbounded multi-chunk (chunks=%d ntlv=%u slen=%u tail_idx=%u tail_mt=%u)",
+                  jcnt, (unsigned)(ld.c2 >> 16), (unsigned)slen,
+                  (unsigned)(ld.c1 >> 16), (unsigned)out_mt);
+        }
+
+        /* 6d-e: keyed dedup ring suppresses exact repeats, emits on change & after clear */
+        {
+            uint8_t b5202[64];
+            uint32_t bp = 0u;
+            static const uint8_t v_idx[2] = { 0x00, 0x07 };
+            static const uint8_t v_mt[1]  = { 29u };
+            static const uint8_t v_ex1[2] = { 0x00, 0x5A };
+            struct rg_diag ld;
+            int jc1, jc2, jc3, jc4;
+            memset(&S, 0, sizeof S);
+            S.cur_index = -1;
+
+            ADD_TLV(b5202, bp, 0x01, v_idx, 2u);
+            ADD_TLV(b5202, bp, 0x03, v_mt,  1u);
+            ADD_TLV(b5202, bp, 0x0B, v_ex1, 2u);
+
+            g_diag_capture_n = 0;
+            rg_handle_5202(&S, 0, b5202, bp);
+            REASSEMBLE_STAGE19(sbuf, slen, jc1, ld);
+
+            /* Identical repeat -> suppressed (0 records) */
+            g_diag_capture_n = 0;
+            rg_handle_5202(&S, 0, b5202, bp);
+            REASSEMBLE_STAGE19(sbuf, slen, jc2, ld);
+
+            /* Change 0x0B value -> re-emitted (1 record) */
+            b5202[bp - 1u] = 0xB4u;
+            g_diag_capture_n = 0;
+            rg_handle_5202(&S, 0, b5202, bp);
+            REASSEMBLE_STAGE19(sbuf, slen, jc3, ld);
+
+            /* Clear route (rg_m_clear) -> same frame re-emitted (1 record) */
+            rg_m_clear(&S);
+            g_diag_capture_n = 0;
+            rg_handle_5202(&S, 0, b5202, bp);
+            REASSEMBLE_STAGE19(sbuf, slen, jc4, ld);
+
+            CHECK(jc1 == 1 && jc2 == 0 && jc3 == 1 && jc4 == 1,
+                  "v6d-e: keyed dedup ring (first=%d repeat=%d changed=%d after_clear=%d)",
+                  jc1, jc2, jc3, jc4);
+        }
+
+        #undef ADD_TLV
+        #undef REASSEMBLE_STAGE19
+    }
+
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASS",
            failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;

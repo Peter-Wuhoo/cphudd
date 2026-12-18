@@ -299,7 +299,7 @@ static void storm_guard(void)
  * string so a diff of the two lines reads as a suffix, not a rewrite. */
 #define CPHUDD_BUILD "pkg-v1rev-fix3+ld+diag9+blobv2diag+logsplit+usblog+sdcopy2+v3func3u+HOTREPLAY"
 #else
-#define CPHUDD_BUILD "pkg-v1rev-fix3+ld+diag9+blobv2diag+logsplit+usblog+sdcopy2+v3func6c"
+#define CPHUDD_BUILD "pkg-v1rev-fix3+ld+diag9+blobv2diag+logsplit+usblog+sdcopy2+v3func6d"
 #endif
 #endif
 #define CPHUDD_HOT_DST  "/tmp/cphudd.hot"
@@ -1493,6 +1493,128 @@ typedef char rg_wire_buf_must_hold_diag[
 static char g_road[128];
 static unsigned g_road_len;
 
+/* v3func6d (2026-12-18, Muse 5202 roundabout angle diag brief):
+ * Stage-19 JUNC stream reassembly + compact single-line formatter.
+ * Reassembles multi-chunk streams keyed by msg_id into g_junc_buf[2048];
+ * any buffer/format/chunk cap or gap is explicitly flagged on the output line
+ * and never silently dropped. */
+#define JUNC_BUF_CAP 2048u
+static uint8_t  g_junc_buf[JUNC_BUF_CAP];
+static unsigned g_junc_len;
+static unsigned g_junc_msg_id;
+static unsigned g_junc_next_chunk;
+static int      g_junc_gap;
+static int      g_junc_buf_ovf;
+
+static void junc_append_str(char *dst, size_t dsz, size_t *pos,
+                            const char *s, int *ovf)
+{
+    size_t n = strlen(s);
+    if (*pos + n >= dsz) { *ovf = 1; return; }
+    memcpy(dst + *pos, s, n);
+    *pos += n;
+    dst[*pos] = '\0';
+}
+
+static void junc_append_raw_val(char *dst, size_t dsz, size_t *pos,
+                                const uint8_t *val, unsigned vlen, int *ovf)
+{
+    char hdr[24];
+    unsigned i;
+    int hn;
+    if (*pos > 0u) junc_append_str(dst, dsz, pos, ",", ovf);
+    hn = snprintf(hdr, sizeof hdr, "%u:", vlen);
+    if (hn < 0 || *pos + (size_t)hn + (size_t)vlen * 2u >= dsz) {
+        *ovf = 1;
+        return;
+    }
+    memcpy(dst + *pos, hdr, (size_t)hn);
+    *pos += (size_t)hn;
+    for (i = 0u; i < vlen; i++) {
+        static const char hx[] = "0123456789abcdef";
+        dst[(*pos)++] = hx[(val[i] >> 4) & 0x0Fu];
+        dst[(*pos)++] = hx[val[i] & 0x0Fu];
+    }
+    dst[*pos] = '\0';
+}
+
+static void junc_fmt_emit(const struct rg_diag *d,
+                          const uint8_t *stream, unsigned slen,
+                          int chunk_gap, int buf_ovf)
+{
+    unsigned midx = (unsigned)(d->c1 >> 16);
+    unsigned blen = (unsigned)(d->c1 & 0xFFFFu);
+    unsigned ntlv = (unsigned)(d->c2 >> 16);
+    unsigned mt   = (unsigned)((d->c2 >> 8) & 0xFFu);
+    unsigned src  = (unsigned)(d->c2 & 0xFFu);
+    int truncated = (d->pkt & 0x80000000u) ? 1 : 0;
+    unsigned trunc_off = (unsigned)(d->pkt & 0x7FFFFFFFu);
+    int val_capped = (d->err & (1u << 16)) ? 1 : 0;
+    int chunk_cap  = (d->err & (1u << 17)) ? 1 : 0;
+
+    char idx_s[16], mt_s[16];
+    char tlvs_s[1024];
+    char v08[192], v09[192], v0a[512], v0b[192];
+    char tail[160];
+    size_t pt = 0u, p08 = 0u, p09 = 0u, p0a = 0u, p0b = 0u, ptail = 0u;
+    int fmt_ovf = 0;
+    unsigned off = 0u, i;
+    const char *src_s = (src == 1u) ? "apple" : (src == 2u) ? "baidu" : "";
+
+    tlvs_s[0] = '\0';
+    v08[0] = v09[0] = v0a[0] = v0b[0] = tail[0] = '\0';
+    if (midx == 0xFFFFu) snprintf(idx_s, sizeof idx_s, "none");
+    else                 snprintf(idx_s, sizeof idx_s, "%u", midx);
+    if (mt == 0xFFu)     snprintf(mt_s, sizeof mt_s, "none");
+    else                 snprintf(mt_s, sizeof mt_s, "%u", mt);
+
+    /* 1. Ordered TLV inventory: ntlv entries of [u16 LE id][u16 LE len]. */
+    for (i = 0u; i < ntlv; i++) {
+        unsigned pid, tlen;
+        char item[24];
+        if (off + 4u > slen) { buf_ovf = 1; break; }
+        pid  = (unsigned)stream[off] | ((unsigned)stream[off + 1u] << 8);
+        tlen = (unsigned)stream[off + 2u] | ((unsigned)stream[off + 3u] << 8);
+        off += 4u;
+        snprintf(item, sizeof item, "%s%02x:%u", pt ? "," : "", pid, tlen);
+        junc_append_str(tlvs_s, sizeof tlvs_s, &pt, item, &fmt_ovf);
+    }
+
+    /* 2. Raw value stream for 0x08/0x09/0x0A/0x0B: [u8 id][u16 LE vlen][raw]. */
+    while (off + 3u <= slen) {
+        unsigned pid  = (unsigned)stream[off];
+        unsigned vlen = (unsigned)stream[off + 1u] | ((unsigned)stream[off + 2u] << 8);
+        off += 3u;
+        if (off + vlen > slen) { buf_ovf = 1; break; }
+        if      (pid == 0x08u) junc_append_raw_val(v08, sizeof v08, &p08, stream + off, vlen, &fmt_ovf);
+        else if (pid == 0x09u) junc_append_raw_val(v09, sizeof v09, &p09, stream + off, vlen, &fmt_ovf);
+        else if (pid == 0x0Au) junc_append_raw_val(v0a, sizeof v0a, &p0a, stream + off, vlen, &fmt_ovf);
+        else if (pid == 0x0Bu) junc_append_raw_val(v0b, sizeof v0b, &p0b, stream + off, vlen, &fmt_ovf);
+        off += vlen;
+    }
+
+    if (truncated) {
+        char tb[32];
+        snprintf(tb, sizeof tb, " truncated@%u", trunc_off);
+        junc_append_str(tail, sizeof tail, &ptail, tb, &fmt_ovf);
+    }
+    if (val_capped) junc_append_str(tail, sizeof tail, &ptail, " val_capped", &fmt_ovf);
+    if (chunk_cap)  junc_append_str(tail, sizeof tail, &ptail, " chunk_cap", &fmt_ovf);
+    if (chunk_gap)  junc_append_str(tail, sizeof tail, &ptail, " chunk_gap", &fmt_ovf);
+    if (buf_ovf)    junc_append_str(tail, sizeof tail, &ptail, " buf_overflow", &fmt_ovf);
+    if (fmt_ovf)    junc_append_str(tail, sizeof tail, &ptail, " fmt_overflow", &fmt_ovf);
+
+    dlog("rgdiag: JUNC seq=%u idx=%s t=%s blen=%u ntlv=%u src=%s "
+         "tlvs=%s t08=%s t09=%s t0a=%s t0b=%s%s",
+         d->seq, idx_s, mt_s, blen, ntlv, src_s,
+         pt ? tlvs_s : "(none)",
+         p08 ? v08 : "absent",
+         p09 ? v09 : "absent",
+         p0a ? v0a : "absent",
+         p0b ? v0b : "absent",
+         tail);
+}
+
 static void log_diag(const struct rg_diag *d)
 {
     /* v3func1 (2026-11-14): the record is 56 bytes and arrives twice per
@@ -1800,6 +1922,54 @@ static void log_diag(const struct rg_diag *d)
         dlog("rgdiag: T8 seq=%u midx=%u icon=%u dist=%u road=%s",
              d->seq, (unsigned)d->c1, (unsigned)d->c4, (unsigned)d->pkt,
              n ? road : "(empty)");
+        return;
+    }
+    /* v3func6d (2026-12-18, Muse 5202 angle diag brief): stage 19 -- JUNC. */
+    if (d->stage == 19) {
+        unsigned msg_id = (unsigned)(d->c4 >> 16);
+        unsigned total  = (unsigned)((d->c4 >> 8) & 0xFFu);
+        unsigned cidx   = (unsigned)(d->c4 & 0xFFu);
+        unsigned plen   = (unsigned)d->ok;
+        const uint8_t *p1 = (const uint8_t *)d + 32u;
+        const uint8_t *p2 = (const uint8_t *)d + 104u;
+        uint8_t chunk[126];
+        unsigned k;
+        if (plen > 126u) plen = 126u;
+        for (k = 0u; k < plen && k < 70u; k++) chunk[k] = p1[k];
+        for (; k < plen; k++) chunk[k] = p2[k - 70u];
+
+        if (total <= 1u && cidx == 0u) {
+            junc_fmt_emit(d, chunk, plen, 0, 0);
+            return;
+        }
+        if (cidx == 0u || msg_id != g_junc_msg_id) {
+            g_junc_msg_id = msg_id;
+            g_junc_len = 0u;
+            g_junc_next_chunk = 0u;
+            g_junc_gap = (cidx != 0u) ? 1 : 0;
+            g_junc_buf_ovf = 0;
+        }
+        if (cidx != g_junc_next_chunk) g_junc_gap = 1;
+        if (g_junc_len + plen <= JUNC_BUF_CAP) {
+            memcpy(g_junc_buf + g_junc_len, chunk, plen);
+            g_junc_len += plen;
+        } else {
+            unsigned room = (g_junc_len < JUNC_BUF_CAP)
+                          ? (JUNC_BUF_CAP - g_junc_len) : 0u;
+            if (room > 0u) {
+                memcpy(g_junc_buf + g_junc_len, chunk, room);
+                g_junc_len += room;
+            }
+            g_junc_buf_ovf = 1;
+        }
+        g_junc_next_chunk = cidx + 1u;
+        if ((d->flags & 1u) || (total > 0u && cidx + 1u >= total)) {
+            junc_fmt_emit(d, g_junc_buf, g_junc_len, g_junc_gap, g_junc_buf_ovf);
+            g_junc_len = 0u;
+            g_junc_next_chunk = 0u;
+            g_junc_gap = 0;
+            g_junc_buf_ovf = 0;
+        }
         return;
     }
     /* Unknown stage: say so loudly. A silent drop here is how a whole
