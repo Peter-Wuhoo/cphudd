@@ -299,7 +299,7 @@ static void storm_guard(void)
  * string so a diff of the two lines reads as a suffix, not a rewrite. */
 #define CPHUDD_BUILD "pkg-v1rev-fix3+ld+diag9+blobv2diag+logsplit+usblog+sdcopy2+v3func3u+HOTREPLAY"
 #else
-#define CPHUDD_BUILD "pkg-v1rev-fix3+ld+diag9+blobv2diag+logsplit+usblog+sdcopy2+v3func6d"
+#define CPHUDD_BUILD "pkg-v1rev-fix3+ld+diag9+blobv2diag+logsplit+usblog+sdcopy2+v3func6e"
 #endif
 #endif
 #define CPHUDD_HOT_DST  "/tmp/cphudd.hot"

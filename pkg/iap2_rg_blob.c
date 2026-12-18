@@ -187,14 +187,18 @@ struct rg_lane_slot {
 /* v3func6 (Item 1): keyed maneuver ring (replaces flat mtype[32]/mknown[32]).
  * Baidu Maps allocates incrementing ManeuverIndex past 31 within ~18 min;
  * flat indexing dropped idx >= 32 and froze the HUD arrow on idx 31.
- * v3func6c (Item 1): reuse spare bits of `valid` (entry stays 4 B):
+ * v3func6c (Item 1): reuse spare bits of `valid`:
  *   bit 0 (RG_M_VALID) = slot occupied
- *   bit 1 (RG_M_FORK)  = t=53 with 0x5202 desc containing "匝道" or "去往" */
+ *   bit 1 (RG_M_FORK)  = t=53 with 0x5202 desc containing "匝道" or "去往"
+ * v3func6e (2026-12-18): store 0x5202 TLV 0x0B exit angle (i16BE deg) in slot:
+ *   bit 2 (RG_M_ANGLE) = exit_angle holds a valid [-180..+180] deg 0x0B value */
 #define RG_M_VALID 0x01u
 #define RG_M_FORK  0x02u
+#define RG_M_ANGLE 0x04u
 
 struct rg_maneuver_slot {
     uint16_t key;
+    int16_t  exit_angle;
     uint8_t  type;
     uint8_t  valid;
 };
@@ -731,6 +735,7 @@ static void rg_m_clear(struct rg_state *s)
     for (i = 0; i < (uint32_t)RG_MAX_MANEUVER; i++) {
         s->mring[i].valid = 0u;
         s->mring[i].key = 0u;
+        s->mring[i].exit_angle = 0;
         s->mring[i].type = 0u;
         s->junc_dedup[i].valid = 0u;
         s->junc_dedup[i].key = 0u;
@@ -744,33 +749,43 @@ static void rg_m_clear(struct rg_state *s)
     s->c_src_sent_n = 0u;
 }
 
-static int rg_m_find_ex(const struct rg_state *s, uint16_t key,
-                        uint8_t *type_out, uint8_t *flags_out)
+static int rg_m_find_full(const struct rg_state *s, uint16_t key,
+                          uint8_t *type_out, uint8_t *flags_out,
+                          int16_t *angle_out)
 {
     uint32_t i;
     for (i = 0; i < (uint32_t)RG_MAX_MANEUVER; i++) {
         if ((s->mring[i].valid & RG_M_VALID) && s->mring[i].key == key) {
-            if (type_out) *type_out = s->mring[i].type;
+            if (type_out)  *type_out  = s->mring[i].type;
             if (flags_out) *flags_out = s->mring[i].valid;
+            if (angle_out) *angle_out = s->mring[i].exit_angle;
             return 1;
         }
     }
     return 0;
 }
 
-static int rg_m_find(const struct rg_state *s, uint16_t key, uint8_t *type_out)
+static int rg_m_find_ex(const struct rg_state *s, uint16_t key,
+                        uint8_t *type_out, uint8_t *flags_out)
 {
-    return rg_m_find_ex(s, key, type_out, 0);
+    return rg_m_find_full(s, key, type_out, flags_out, 0);
 }
 
-static void rg_m_put(struct rg_state *s, uint16_t key, uint8_t type, uint8_t flags)
+static int rg_m_find(const struct rg_state *s, uint16_t key, uint8_t *type_out)
+{
+    return rg_m_find_full(s, key, type_out, 0, 0);
+}
+
+static void rg_m_put_ex(struct rg_state *s, uint16_t key, uint8_t type,
+                        uint8_t flags, int16_t exit_angle)
 {
     uint32_t i, slot;
-    uint8_t v = (uint8_t)(RG_M_VALID | (flags & RG_M_FORK));
+    uint8_t v = (uint8_t)(RG_M_VALID | (flags & (RG_M_FORK | RG_M_ANGLE)));
     for (i = 0; i < (uint32_t)RG_MAX_MANEUVER; i++) {
         if ((s->mring[i].valid & RG_M_VALID) && s->mring[i].key == key) {
             s->mring[i].type = type;
             s->mring[i].valid = v;
+            s->mring[i].exit_angle = (v & RG_M_ANGLE) ? exit_angle : 0;
             return;
         }
     }
@@ -778,7 +793,64 @@ static void rg_m_put(struct rg_state *s, uint16_t key, uint8_t type, uint8_t fla
     s->mring[slot].key = key;
     s->mring[slot].type = type;
     s->mring[slot].valid = v;
+    s->mring[slot].exit_angle = (v & RG_M_ANGLE) ? exit_angle : 0;
     s->m_wr = (slot + 1u) % (uint32_t)RG_MAX_MANEUVER;
+}
+
+/* v3func6e (2026-12-18): calibrated 0x0B exit angle -> CCW roundabout compass
+ * pin glyph 38..49 (12 sectors x 30 deg, verified on 038.png..049.png):
+ *   alpha in [-180..+180] deg (0=straight ahead, +right, -left)
+ *   theta = (180 - alpha) mod 360 in [0..359]
+ *   sector = ((theta + 15) / 30) mod 12
+ *     0 -> 49 (6 o'clock)   1 -> 38 (5 o'clock)   2 -> 39 (4 o'clock)
+ *     3 -> 40 (3 o'clock)   4 -> 41 (2 o'clock)   5 -> 42 (1 o'clock)
+ *     6 -> 43 (12 o'clock)  7 -> 44 (11 o'clock)  8 -> 45 (10 o'clock)
+ *     9 -> 46 (9 o'clock)  10 -> 47 (8 o'clock)  11 -> 48 (7 o'clock)
+ * Uses subtraction loop (zero division libcalls under -nostdlib). */
+static uint8_t rg_rb_icon_from_angle(int16_t alpha)
+{
+    int32_t theta;
+    uint32_t sec = 0u;
+    if (alpha < -180 || alpha > 180) return HUD_ICON_STRAIGHT;
+    theta = 180 - (int32_t)alpha;
+    if (theta >= 360) theta -= 360;
+    theta += 15;
+    while (theta >= 30) {
+        theta -= 30;
+        sec++;
+    }
+    if (sec >= 12u) sec -= 12u;
+    return (sec == 0u) ? 49u : (uint8_t)(37u + sec);
+}
+
+/* v3func6e (brief #3): t=6 ENTER_ROUNDABOUT preview lookup.
+ * Scans cur_idx+1..cur_idx+8 in key order within current route's mring:
+ *   - skips contiguous t=6 and angle-less 28..46 placeholders (e.g. idx5),
+ *   - uses first 28..46 carrying a valid 0x0B exit angle (e.g. idx6),
+ *   - stops immediately on any non-roundabout maneuver (mt!=6 && !(28..46)). */
+static int rg_rb_preview_angle(const struct rg_state *s, uint16_t cur_idx,
+                               int16_t *angle_out)
+{
+    uint32_t d;
+    for (d = 1u; d <= 8u; d++) {
+        uint32_t kk = (uint32_t)cur_idx + d;
+        uint8_t mt = 0u, mf = 0u;
+        int16_t ang = 0;
+        if (kk > 0xFFFFu) break;
+        if (!rg_m_find_full(s, (uint16_t)kk, &mt, &mf, &ang))
+            continue;
+        if (mt >= MT_ROUNDABOUT_EXIT_FIRST && mt <= MT_ROUNDABOUT_EXIT_LAST) {
+            if (mf & RG_M_ANGLE) {
+                *angle_out = ang;
+                return 1;
+            }
+            continue;
+        }
+        if (mt == MT_ENTER_ROUNDABOUT)
+            continue;
+        break;
+    }
+    return 0;
 }
 
 /* v3func6c (Item 1): scan 0x5202 TLV 0x02 (desc) for UTF-8 "匝道"
@@ -1565,10 +1637,11 @@ static void rg_emit_if_changed(struct rg_state *s, uint32_t base)
     uint8_t icon = HUD_ICON_HIDE;
     uint8_t t = MT_NOT_SET;
     uint8_t mflags = 0u;
+    int16_t mangle = 0;
     uint16_t dist = 0;
     if (s->visible) {
         if (s->cur_index >= 0)
-            rg_m_find_ex(s, (uint16_t)s->cur_index, &t, &mflags);
+            rg_m_find_full(s, (uint16_t)s->cur_index, &t, &mflags, &mangle);
         /* = rg_icon_for_type(t), evaluated on the base-relative map */
         icon = (t == MT_NOT_SET) ? HUD_ICON_STRAIGHT
                                  : (t < 54 ? rg_map_ptr(base)[t] : HUD_ICON_HIDE);
@@ -1580,6 +1653,17 @@ static void rg_emit_if_changed(struct rg_state *s, uint32_t base)
          * Strictly gated on t == MT_CHANGE_HIGHWAY_RIGHT so other types are unaffected. */
         if (t == MT_CHANGE_HIGHWAY_RIGHT && (mflags & RG_M_FORK))
             icon = HUD_ICON_FORK_RIGHT;
+        /* v3func6e (2026-12-18): roundabout exit angle -> compass pin 38..49.
+         * Strictly gated on roundabout exit (28..46) and entry preview (6);
+         * falls back to rg_map (icon=1) whenever no valid 0x0B is available. */
+        if (t >= MT_ROUNDABOUT_EXIT_FIRST && t <= MT_ROUNDABOUT_EXIT_LAST) {
+            if (mflags & RG_M_ANGLE)
+                icon = rg_rb_icon_from_angle(mangle);
+        } else if (t == MT_ENTER_ROUNDABOUT && s->cur_index >= 0) {
+            int16_t pang = 0;
+            if (rg_rb_preview_angle(s, (uint16_t)s->cur_index, &pang))
+                icon = rg_rb_icon_from_angle(pang);
+        }
         dist = (s->dist_next_m > 65535u) ? 65535u : (uint16_t)s->dist_next_m;
     }
     /* v3func4c (2026-11-17): lane_valid now comes from a CACHE LOOKUP keyed
@@ -2737,17 +2821,20 @@ static void rg_handle_5201(struct rg_state *s, uint32_t base,
         s->cur_index = -1;
         return;
     }
-    /* v3func6d (brief #4): hard data-source criteria on every non-hard-end
-     * 0x5201 (direct unbounded walk so TLV 0x13 past slot 20 cannot be missed). */
+    /* v3func6d/6e (brief #4 / fix #1): hard data-source criteria on state!=0
+     * 0x5201 frames (direct unbounded walk; state=0 init/end frames carry no
+     * 0x13 and must not veto Apple classification). */
     {
         uint32_t off = 0u;
-        uint8_t saw_13 = 0u, saw_sent = 0u;
+        uint8_t saw_13 = 0u, saw_sent = 0u, st_val = 0xFFu;
         while (off + 4u <= blen) {
             uint32_t tl = be16(body + off);
             uint16_t pid;
             if (tl < 4u || off + tl > blen) break;
             pid = be16(body + off + 2u);
-            if (pid == 0x13u) {
+            if (pid == 0x01u && tl >= 5u) {
+                st_val = body[off + 4u];
+            } else if (pid == 0x13u) {
                 saw_13 = 1u;
             } else if (pid == 0x0Du && tl >= 6u) {
                 uint32_t j, vlen = tl - 4u;
@@ -2760,9 +2847,11 @@ static void rg_handle_5201(struct rg_state *s, uint32_t base,
             }
             off += tl;
         }
-        s->c_src_5201_n++;
-        if (saw_13)   s->c_src_0x13_n++;
-        if (saw_sent) s->c_src_sent_n++;
+        if (st_val != 0u) {
+            s->c_src_5201_n++;
+            if (saw_13)   s->c_src_0x13_n++;
+            if (saw_sent) s->c_src_sent_n++;
+        }
     }
     if ((f = rg_find(t, n, 0x01)) && f->vlen >= 1) {
         uint8_t st = f->val[0];
@@ -2967,8 +3056,9 @@ static void rg_handle_5202(struct rg_state *s, uint32_t base,
     uint32_t stream_bytes = 0u, err_flags = 0u, n_0a = 0u;
     uint32_t sig = 2166136261u;
     uint16_t midx = 0xFFFFu;
+    int16_t  exit_angle = 0;
     uint8_t  mt = 0xFFu;
-    uint8_t  has_idx = 0u, has_mt = 0u, truncated = 0u;
+    uint8_t  has_idx = 0u, has_mt = 0u, has_angle = 0u, truncated = 0u;
     const uint8_t *desc_p = 0;
     uint32_t desc_len = 0u;
 
@@ -3014,6 +3104,12 @@ static void rg_handle_5202(struct rg_state *s, uint32_t base,
         } else if (pid == 0x03u && !has_mt && vlen >= 1u) {
             mt = val[0];
             has_mt = 1u;
+        } else if (pid == 0x0Bu && !has_angle && vlen == 2u) {
+            int16_t ang = (int16_t)be16(val);
+            if (ang >= -180 && ang <= 180) {
+                exit_angle = ang;
+                has_angle = 1u;
+            }
         }
 
         /* Diagnostic inventory + raw 0x08..0x0B accounting + dedup signature. */
@@ -3040,15 +3136,17 @@ static void rg_handle_5202(struct rg_state *s, uint32_t base,
     sig = rg_fnv1a_byte(sig, truncated);
     sig = rg_fnv1a_u16(sig, (uint16_t)(trunc_off & 0xFFFFu));
 
-    /* Production maneuver cache update (unchanged behaviour; icon map untouched). */
+    /* Production maneuver cache update (v3func6e: store valid 0x0B in same slot). */
     if (has_idx && has_mt) {
         uint8_t mflags = 0u;
         /* v3func6c (Item 1): mark t=53 ramp/exit maneuvers at table-fill time
          * from the full (untruncated) 0x5202 TLV 0x02 description. */
         if (mt == MT_CHANGE_HIGHWAY_RIGHT && desc_p && desc_len >= 6u &&
             rg_desc_has_ramp_kw(desc_p, desc_len))
-            mflags = RG_M_FORK;
-        rg_m_put(s, midx, mt, mflags);
+            mflags |= RG_M_FORK;
+        if (has_angle)
+            mflags |= RG_M_ANGLE;
+        rg_m_put_ex(s, midx, mt, mflags, exit_angle);
     }
 
     rg_junc_emit(s, body, blen, midx, mt, tlv_total, truncated, trunc_off,
@@ -3265,9 +3363,12 @@ void rg_handle(uint32_t base, uint8_t handle, const uint8_t *pkt)
     struct rg_state *s = RG_STATE(base);
     uint32_t total = be16(pkt);
     uint16_t id = be16(pkt + 2);
-    if (total < 4) return;
+    /* v3func6e (fix #2): iAP2 MessageLength includes the 2 B StartOfMessage
+     * (0x4040) preceding pkt, so the TLV body starting at pkt+4 has length
+     * total - 6 (verified 61/61 on 5204, 20/20 on 5201, 34/34 on 5202). */
+    if (total < 6u) return;
     const uint8_t *body = pkt + 4;
-    uint32_t blen = total - 4;
+    uint32_t blen = total - 6u;
     switch (id) {
     /* v3func1: no per-frame diag emission any more. */
     case 0x5201: s->c_c1++; rg_handle_5201(s, base, body, blen); break;

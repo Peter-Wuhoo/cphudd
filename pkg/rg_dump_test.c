@@ -949,9 +949,9 @@ int main(void)
         uint32_t mpos;
         int k;
 
-        /* 1. Struct size invariant: struct rg_maneuver_slot must stay 4 B */
-        CHECK(sizeof(struct rg_maneuver_slot) == 4u,
-              "v6c-i1-sz: sizeof(struct rg_maneuver_slot) == 4 (got %u)",
+        /* 1. Struct size invariant: v3func6e adds int16_t exit_angle (4 B -> 6 B) */
+        CHECK(sizeof(struct rg_maneuver_slot) == 6u,
+              "v6c-i1-sz: sizeof(struct rg_maneuver_slot) == 6 (got %u)",
               (unsigned)sizeof(struct rg_maneuver_slot));
 
         /* Helper macro to build 0x5202 with optional desc (TLV 0x02) + mtype (TLV 0x03) */
@@ -1230,13 +1230,14 @@ int main(void)
             REASSEMBLE_STAGE19(sbuf, slen, jcnt, ld);
 
             /* Verify: 1 chunk, 10 TLVs, src=1(apple), 0x08..0x0B all present, 3x 0x0A,
-             * not truncated, stream bytes = 10*4 + (4+4+5+5+5+5) = 68 B, icon stays 1 */
+             * not truncated, stream bytes = 10*4 + (4+4+5+5+5+5) = 68 B,
+             * v3func6e: t=29 w/ 0x0B=0 deg -> compass glyph 43 (12 o'clock) */
             CHECK(jcnt == 1 && (ld.c1 >> 16) == 15u && (ld.c1 & 0xFFFFu) == bp &&
                   (ld.c2 >> 16) == 10u && ((ld.c2 >> 8) & 0xFFu) == 29u &&
                   (ld.c2 & 0xFFu) == 1u && ld.pkt == 0u &&
                   (ld.err & 0x0Fu) == 0x0Fu && ((ld.err >> 8) & 0xFFu) == 3u &&
                   slen == 68u && sbuf[0] == 0x00u && sbuf[36] == 0x0Bu &&
-                  g_capture.icon == 1u,
+                  g_capture.icon == 43u,
                   "v6d-a: synthetic roundabout 5202 w/ 0x0A/0x0B (cnt=%d ntlv=%u src=%u err=0x%x slen=%u icon=%u)",
                   jcnt, (unsigned)(ld.c2 >> 16), (unsigned)(ld.c2 & 0xFFu),
                   (unsigned)ld.err, (unsigned)slen, (unsigned)g_capture.icon);
@@ -1413,6 +1414,209 @@ int main(void)
                   jc1, jc2, jc3, jc4);
         }
 
+        /* ---- v3func6e (2026-12-18): roundabout exit angle -> 38..49 & 6d fixes ---- */
+
+        /* Helper: emit synthetic 5202 with optional 0x0B, then 5201 selecting idx */
+        #define SEND_RB_5202(ix, mtv, has_b, angv) do { \
+            uint8_t _b[64]; uint32_t _p = 0u; \
+            uint8_t _vi[2] = { (uint8_t)((ix) >> 8), (uint8_t)((ix) & 0xFFu) }; \
+            uint8_t _vt[1] = { (uint8_t)(mtv) }; \
+            uint8_t _va[2] = { (uint8_t)(((uint16_t)(int16_t)(angv)) >> 8), \
+                               (uint8_t)(((uint16_t)(int16_t)(angv)) & 0xFFu) }; \
+            ADD_TLV(_b, _p, 0x01, _vi, 2u); \
+            ADD_TLV(_b, _p, 0x03, _vt, 1u); \
+            if (has_b) ADD_TLV(_b, _p, 0x0B, _va, 2u); \
+            rg_handle_5202(&S, 0, _b, _p); \
+        } while (0)
+
+        #define SELECT_5201(ix, dm) do { \
+            uint8_t _p1[] = { \
+                0x00, 0x05, 0x00, 0x01, 0x01, \
+                0x00, 0x08, 0x00, 0x0A, 0x00, 0x00, (uint8_t)((dm) >> 8), (uint8_t)((dm) & 0xFFu), \
+                0x00, 0x06, 0x00, 0x0D, (uint8_t)((ix) >> 8), (uint8_t)((ix) & 0xFFu) \
+            }; \
+            rg_handle_5201(&S, 0, _p1, (uint32_t)sizeof _p1); \
+        } while (0)
+
+        /* 6e-a: 4 attested Donghai roundabout exit angles (-179/-58/0/+113 -> 49/45/43/39) */
+        {
+            static const int16_t  angs[4] = { -179, -58, 0, 113 };
+            static const uint8_t  mts[4]  = {   31,  30, 29,  28 };
+            static const uint8_t  want[4] = {   49,  45, 43,  39 };
+            uint8_t got[4];
+            int k, all_ok = 1;
+            memset(&S, 0, sizeof S);
+            S.cur_index = -1;
+            for (k = 0; k < 4; k++) {
+                SEND_RB_5202(10 + k, mts[k], 1, angs[k]);
+                SELECT_5201(10 + k, 200 - k * 20);
+                got[k] = g_capture.icon;
+                if (got[k] != want[k]) all_ok = 0;
+            }
+            CHECK(all_ok,
+                  "v6e-a: Donghai 4 exits -179/-58/0/+113 -> %u/%u/%u/%u (want 49/45/43/39)",
+                  (unsigned)got[0], (unsigned)got[1], (unsigned)got[2], (unsigned)got[3]);
+        }
+
+        /* 6e-b: all 12 calibrated sectors + +-15 deg sector boundaries */
+        {
+            static const struct { int16_t a; uint8_t w; } cases[] = {
+                /* 12 sector centers */
+                { -180, 49 }, { +180, 49 },
+                { +150, 38 }, { +120, 39 }, {  +90, 40 },
+                {  +60, 41 }, {  +30, 42 }, {    0, 43 },
+                {  -30, 44 }, {  -60, 45 }, {  -90, 46 },
+                { -120, 47 }, { -150, 48 },
+                /* +-15 deg boundaries around 12 o'clock (0 deg -> 43) */
+                {  +14, 43 }, {  +15, 43 }, {  +16, 42 },
+                {  -14, 43 }, {  -15, 44 }, {  -16, 44 },
+                /* +-15 deg boundaries around 3 o'clock (+90 deg -> 40: alpha in [+76,+105]) */
+                {  +76, 40 }, {  +75, 41 }, { +105, 40 }, { +106, 39 },
+                /* +-15 deg boundaries around 9 o'clock (-90 deg -> 46: alpha in [-104,-75]) */
+                {  -75, 46 }, {  -74, 45 }, { -105, 47 }, { -104, 46 },
+                /* +-15 deg boundaries around 6 o'clock (+-180 deg -> 49: [-180,-165] U [+166,+180]) */
+                { +166, 49 }, { +165, 38 }, { -165, 49 }, { -164, 48 },
+            };
+            int k, bad = 0;
+            for (k = 0; k < (int)(sizeof cases / sizeof cases[0]); k++) {
+                uint8_t g = rg_rb_icon_from_angle(cases[k].a);
+                if (g != cases[k].w) {
+                    printf("  FAIL boundary alpha=%d got=%u want=%u\n",
+                           (int)cases[k].a, (unsigned)g, (unsigned)cases[k].w);
+                    bad++;
+                }
+            }
+            CHECK(bad == 0,
+                  "v6e-b: all 12 sectors + +-15 deg boundaries (%d cases, bad=%d)",
+                  (int)(sizeof cases / sizeof cases[0]), bad);
+        }
+
+        /* 6e-c: fallback to 1 when 0x0B absent or sentinel 1000; normal t=1/2 untouched */
+        {
+            uint8_t ic_no_b, ic_sent, ic_t1, ic_t2;
+            memset(&S, 0, sizeof S);
+            S.cur_index = -1;
+            SEND_RB_5202(1, 31, 0, 0);      /* t=31 without 0x0B -> 1 */
+            SELECT_5201(1, 250);
+            ic_no_b = g_capture.icon;
+
+            SEND_RB_5202(2, 29, 1, 1000);   /* t=29 with sentinel 1000 -> 1 */
+            SELECT_5201(2, 220);
+            ic_sent = g_capture.icon;
+
+            SEND_RB_5202(3, 1, 1, -99);     /* normal left turn w/ 0x0B -> still 2 */
+            SELECT_5201(3, 200);
+            ic_t1 = g_capture.icon;
+
+            SEND_RB_5202(4, 2, 1, 93);      /* normal right turn w/ 0x0B -> still 3 */
+            SELECT_5201(4, 180);
+            ic_t2 = g_capture.icon;
+
+            CHECK(ic_no_b == 1u && ic_sent == 1u && ic_t1 == 2u && ic_t2 == 3u,
+                  "v6e-c: fallback no_0x0B=%u sentinel1000=%u normal_t1=%u normal_t2=%u",
+                  (unsigned)ic_no_b, (unsigned)ic_sent, (unsigned)ic_t1, (unsigned)ic_t2);
+        }
+
+        /* 6e-d: exact 2026-12-18 Donghai replay: idx3/4 t=6 -> idx5 t=31(no 0x0B) -> idx6 t=31(-179) -> idx7 t=14 */
+        {
+            uint8_t ic_idx4, ic_idx6, ic_idx7;
+            memset(&S, 0, sizeof S);
+            S.cur_index = -1;
+            SEND_RB_5202(3, 6,  0,    0);
+            SEND_RB_5202(4, 6,  0,    0);
+            SEND_RB_5202(5, 31, 0,    0);   /* angle-less placeholder */
+            SEND_RB_5202(6, 31, 1, -179);   /* real Donghai exit 4 */
+            SEND_RB_5202(7, 14, 1,   13);   /* post-roundabout keep right */
+
+            SELECT_5201(4, 231);            /* entering roundabout -> preview idx6 = 49 */
+            ic_idx4 = g_capture.icon;
+            SELECT_5201(6, 277);            /* on exit 4 -> 49 */
+            ic_idx6 = g_capture.icon;
+            SELECT_5201(7, 2899);           /* post-roundabout -> 5 (keep right) */
+            ic_idx7 = g_capture.icon;
+
+            CHECK(ic_idx4 == 49u && ic_idx6 == 49u && ic_idx7 == 5u,
+                  "v6e-d: Donghai replay t=6 preview skips angle-less idx5 -> 49/49/5 (got %u/%u/%u)",
+                  (unsigned)ic_idx4, (unsigned)ic_idx6, (unsigned)ic_idx7);
+        }
+
+        /* 6e-e: t=6 stops on non-roundabout maneuver (never borrows across junctions/routes) */
+        {
+            uint8_t ic_blocked, ic_after_clear;
+            memset(&S, 0, sizeof S);
+            S.cur_index = -1;
+            SEND_RB_5202(10, 6,  0,    0);  /* t=6 */
+            SEND_RB_5202(11, 2,  1,   90);  /* non-roundabout right turn -> barrier! */
+            SEND_RB_5202(12, 31, 1, -179);  /* next roundabout -> must NOT be borrowed */
+            SELECT_5201(10, 150);
+            ic_blocked = g_capture.icon;
+
+            /* Hard clear -> fresh route with lone t=6 -> must stay 1 */
+            rg_m_clear(&S);
+            SEND_RB_5202(10, 6, 0, 0);
+            SELECT_5201(10, 140);
+            ic_after_clear = g_capture.icon;
+
+            CHECK(ic_blocked == 1u && ic_after_clear == 1u,
+                  "v6e-e: t=6 preview stops at non-roundabout (%u) and after clear (%u)",
+                  (unsigned)ic_blocked, (unsigned)ic_after_clear);
+        }
+
+        /* 6e-f: two 6d bugfixes: (1) state=0 does not veto Apple src; (2) rg_handle total-6 no false truncated@ */
+        {
+            static const uint8_t st0_no13[] = {
+                0x00, 0x06, 0x00, 0x00, 0x00, 0x10,
+                0x00, 0x05, 0x00, 0x01, 0x00
+            };
+            static const uint8_t st1_apple[] = {
+                0x00, 0x05, 0x00, 0x01, 0x01,
+                0x00, 0x06, 0x00, 0x0D, 0x00, 0x06,
+                0x00, 0x0F, 0x00, 0x13, 'A','p','p','l','e',' ','M','a','p','s', 0x00
+            };
+            uint8_t wire5202[64];
+            uint32_t wp = 4u; /* [0..1]=total(incl 0x4040), [2..3]=0x5202, [4..]=body */
+            static const uint8_t v_idx[2] = { 0x00, 0x06 };
+            static const uint8_t v_mt[1]  = { 31u };
+            static const uint8_t v_ex[2]  = { 0xFF, 0x4D };
+            struct rg_diag ld;
+            int jc;
+            memset(&ld, 0, sizeof ld);
+            memset(&S, 0, sizeof S);
+            S.cur_index = -1;
+
+            /* 2x state=0 init frames without 0x13, then 2x state=1 Apple frames */
+            rg_handle_5201(&S, 0, st0_no13, (uint32_t)sizeof st0_no13);
+            rg_handle_5201(&S, 0, st0_no13, (uint32_t)sizeof st0_no13);
+            rg_handle_5201(&S, 0, st1_apple, (uint32_t)sizeof st1_apple);
+            rg_handle_5201(&S, 0, st1_apple, (uint32_t)sizeof st1_apple);
+
+            ADD_TLV(wire5202, wp, 0x01, v_idx, 2u);
+            ADD_TLV(wire5202, wp, 0x03, v_mt,  1u);
+            ADD_TLV(wire5202, wp, 0x0B, v_ex,  2u);
+            /* iAP2 MessageLength = 2 (0x4040) + 2 (len) + 2 (id) + body_len = wp + 2 */
+            {
+                uint32_t msg_len = wp + 2u;
+                wire5202[0] = (uint8_t)(msg_len >> 8);
+                wire5202[1] = (uint8_t)(msg_len & 0xFFu);
+                wire5202[2] = 0x52u;
+                wire5202[3] = 0x02u;
+                /* 2 trailing garbage bytes outside real body, simulating old total-4 bug */
+                wire5202[wp] = 0x03u;
+                wire5202[wp + 1u] = 0x48u;
+            }
+            g_diag_capture_n = 0;
+            rg_handle(0, 0, wire5202);
+            REASSEMBLE_STAGE19(sbuf, slen, jc, ld);
+
+            CHECK(jc == 1 && (ld.c2 & 0xFFu) == 1u && ld.pkt == 0u &&
+                  (ld.c1 & 0xFFFFu) == (wp - 4u) && g_capture.icon == 49u,
+                  "v6e-f: state=0 ignored -> src=apple(%u), rg_handle total-6 -> pkt=0x%x blen=%u icon=%u",
+                  (unsigned)(ld.c2 & 0xFFu), (unsigned)ld.pkt,
+                  (unsigned)(ld.c1 & 0xFFFFu), (unsigned)g_capture.icon);
+        }
+
+        #undef SEND_RB_5202
+        #undef SELECT_5201
         #undef ADD_TLV
         #undef REASSEMBLE_STAGE19
     }
