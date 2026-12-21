@@ -196,7 +196,7 @@ static const uint8_t rg_maneuver_icon[54] __attribute__((used)) = {
     /* 16 EXIT_FERRY               */ HUD_ICON_STRAIGHT,
     /* 17 CHANGE_FERRY             */ HUD_ICON_STRAIGHT,
     /* 18 START_ROUTE_WITH_U_TURN  */ HUD_ICON_UTURN,
-    /* 19 U_TURN_AT_ROUNDABOUT     */ HUD_ICON_UTURN,
+    /* 19 U_TURN_AT_ROUNDABOUT     */ 49, /* v3func6f (2026-12-21): 13->49 (0x31, 049.png + 6e Donghai verified CCW 6-o'clock roundabout U-turn) */
     /* 20 LEFT_TURN_AT_END         */ HUD_ICON_LEFT,
     /* 21 RIGHT_TURN_AT_END        */ HUD_ICON_RIGHT,
     /* 22 HIGHWAY_OFF_RAMP_LEFT    */ HUD_ICON_EXIT_LEFT,

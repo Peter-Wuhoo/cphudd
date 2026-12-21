@@ -1615,6 +1615,52 @@ int main(void)
                   (unsigned)(ld.c1 & 0xFFFFu), (unsigned)g_capture.icon);
         }
 
+        /* 6f-a: Baidu Donghai roundabout t=19 (no 0x0B) -> icon=49; normal U-turns t=4/18/26 -> 13 */
+        {
+            uint8_t ic19, ic4, ic18, ic26;
+            memset(&S, 0, sizeof S);
+            S.cur_index = -1;
+            SEND_RB_5202(62, 19, 0, 0);
+            SELECT_5201(62, 210);
+            ic19 = g_capture.icon;
+
+            SEND_RB_5202(63, 4, 0, 0);
+            SELECT_5201(63, 180);
+            ic4 = g_capture.icon;
+
+            SEND_RB_5202(64, 18, 0, 0);
+            SELECT_5201(64, 160);
+            ic18 = g_capture.icon;
+
+            SEND_RB_5202(65, 26, 0, 0);
+            SELECT_5201(65, 140);
+            ic26 = g_capture.icon;
+
+            CHECK(ic19 == 49u && ic4 == 13u && ic18 == 13u && ic26 == 13u,
+                  "v6f-a: t=19 -> 49 (got %u), normal U-turns t=4/18/26 -> 13/13/13 (got %u/%u/%u)",
+                  (unsigned)ic19, (unsigned)ic4, (unsigned)ic18, (unsigned)ic26);
+        }
+
+        /* 6f-b: 54-byte rg_maneuver_icon byte-for-byte check vs v3func6e (only [19]: 0x0d -> 0x31) */
+        {
+            static const uint8_t map6e[54] = {
+                0x01,0x02,0x03,0x01,0x0d,0x01,0x01,0x01,0x07,0x01,0x0c,0x01,0x0c,0x04,0x05,0x01,
+                0x01,0x01,0x0d,0x0d,0x02,0x03,0x15,0x14,0x61,0x62,0x0d,0x0c,0x01,0x01,0x01,0x01,
+                0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x0b,
+                0x09,0x04,0x05,0x01,0x04,0x05
+            };
+            int k, diffs = 0, diff_idx = -1;
+            for (k = 0; k < 54; k++) {
+                if (rg_maneuver_icon[k] != map6e[k]) {
+                    diffs++;
+                    diff_idx = k;
+                }
+            }
+            CHECK(diffs == 1 && diff_idx == 19 && rg_maneuver_icon[19] == 0x31u,
+                  "v6f-b: 54B icon_map diff vs 6e: diffs=%d idx=%d val=0x%02x (want 1, 19, 0x31)",
+                  diffs, diff_idx, (unsigned)rg_maneuver_icon[19]);
+        }
+
         #undef SEND_RB_5202
         #undef SELECT_5201
         #undef ADD_TLV

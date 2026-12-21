@@ -345,7 +345,10 @@ def main():
     # This is a NECESSARY companion to the B-group table change: the domain
     # check exists to catch a row regressing to a never-measured code, and 7
     # is now measured, so it belongs in the set.
-    ALLOWED = {0, 1, 2, 3, 4, 5, 7, 9, 11, 12, 13, 20, 21, 97, 98}
+    # v3func6f (2026-12-21): 49 (0x31) added. Calibrated from 049.png and
+    # verified on-car in v3func6e (2026-12-20 Donghai roundabout exit 4, -179 deg);
+    # index 19 (MT_U_TURN_AT_ROUNDABOUT) updated 0d (13) -> 31 (49).
+    ALLOWED = {0, 1, 2, 3, 4, 5, 7, 9, 11, 12, 13, 20, 21, 49, 97, 98}
     assert len(table) == MAP_SIZE and set(table) <= ALLOWED, \
         f'icon map at {mv:#x} is wrong: {table.hex()} (unmeasured code: ' \
         f'{sorted(set(table) - ALLOWED)})'
@@ -353,8 +356,9 @@ def main():
     # still pass if one row regressed to another legal code.
     # v3func6c Item 1: indices 52..53 updated 15 14 (21/20) -> 04 05 (4/5);
     # indices 22..23 stay 15 14 (21/20).
+    # v3func6f: index 19 updated 0d (13) -> 31 (49).
     EXPECTED_MAP = bytes.fromhex(
-        '010203010d01010107010c010c04050101010d0d0203151461620d0c010101010101010101010101010101010101010b090405010405')
+        '010203010d01010107010c010c04050101010d310203151461620d0c010101010101010101010101010101010101010b090405010405')
     assert table == EXPECTED_MAP, (
         f'icon map mismatch at {mv:#x}\n  got  {table.hex()}\n  want {EXPECTED_MAP.hex()}')
     assert table[1] == 2 and table[2] == 3, 'LEFT/RIGHT not 2/3'

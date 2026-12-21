@@ -140,9 +140,9 @@ static void reset_rec_state(void)
 int main(void)
 {
     /* Verify compiled production build tag */
-    CHECK(strstr(CPHUDD_BUILD, "+v3func6e") != NULL &&
+    CHECK(strstr(CPHUDD_BUILD, "+v3func6f") != NULL &&
           strstr(CPHUDD_BUILD, "v3diag2kfb") == NULL,
-          "v6e-build: compiled real cphudd.c build tag=%s (no v3diag2kfb)", CPHUDD_BUILD);
+          "v6f-build: compiled real cphudd.c build tag=%s (no v3diag2kfb)", CPHUDD_BUILD);
 
     /* ==== PART 1: Feature 2 replay of all 14 fix1 windows (real apply_frame + lane_resend_tick) ==== */
     {

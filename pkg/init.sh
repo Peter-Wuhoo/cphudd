@@ -120,7 +120,7 @@ esac
 boot_w() {
   for m in $(awk '$1 ~ "^/dev/" && $2 ~ "^/(media|run/media|mnt)" && $4 !~ /^ro/ {print $2}' /proc/mounts 2>/dev/null); do
     [ -d "$m" ] || continue
-    echo "boot $(date) pkg-v3func6e" >> "$m/cphudd-boot.txt" 2>/dev/null
+    echo "boot $(date) pkg-v3func6f" >> "$m/cphudd-boot.txt" 2>/dev/null
     sync 2>/dev/null
   done
 }
